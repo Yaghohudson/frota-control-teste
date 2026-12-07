@@ -1932,6 +1932,43 @@ body::before {
   font-size: 12px;
 }
 
+.login-success {
+  background: rgba(16, 185, 129, 0.14);
+  border: 1px solid rgba(16, 185, 129, 0.34);
+  color: #6ee7b7;
+  padding: 8px 10px;
+  border-radius: var(--radius-sm);
+  font-size: 12px;
+}
+
+.login-tabs {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 6px;
+  padding: 4px;
+  border-radius: 11px;
+  background: rgba(15, 23, 42, 0.06);
+  border: 1px solid rgba(148, 163, 184, 0.2);
+}
+
+.login-tab {
+  border: none;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 12px;
+  font-weight: 600;
+  padding: 7px 8px;
+  border-radius: 8px;
+  cursor: pointer;
+  transition: all 0.16s ease;
+}
+
+.login-tab.active {
+  background: var(--blue-main);
+  color: #ffffff;
+  box-shadow: 0 3px 10px rgba(37, 99, 235, 0.28);
+}
+
 .login-hint {
   background: rgba(241, 245, 249, 0.78);
   border: 1px solid rgba(15, 23, 42, 0.08);
@@ -4752,6 +4789,13 @@ body::before {
   border-color: rgba(148, 163, 184, 0.2);
   color: #94a3b8;
 }
+
+.login-tabs {
+  background: rgba(15, 23, 42, 0.72);
+  border-color: rgba(148, 163, 184, 0.22);
+}
+.login-tab { color: #94a3b8; }
+.login-tab.active { background: #3b82f6; color: #ffffff; }
 
 .login-hint code {
   background: rgba(59, 130, 246, 0.16);

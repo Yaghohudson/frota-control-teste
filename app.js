@@ -4,6 +4,24 @@ const SESSION_STORAGE_KEY = 'frotacontrol_session_v2';
 const SIDEBAR_COLLAPSE_KEY = 'frotacontrol_sidebar_collapsed_v1';
 const DATA_EPOCH = 'operacional_ferias_se_2026_12_04_v9';
 const API_URL = '/api/state';
+const FC_SUPABASE_URL = 'https://fcbzwanwvbbddozdvent.supabase.co';
+const FC_SUPABASE_KEY = 'sb_publishable_XjqeYMaTvia0QozRPZUDow_I1IawLNb';
+let fcSbClient = null;
+try {
+  if (typeof window !== 'undefined' && window.supabase && typeof window.supabase.createClient === 'function') {
+    fcSbClient = window.supabase.createClient(FC_SUPABASE_URL, FC_SUPABASE_KEY);
+  }
+} catch (_) {}
+
+let cloudSession = null;
+let _cloudSyncSuspend = false;
+let _cloudSyncTimer = null;
+let _cloudSyncInProgress = false;
+let _cloudSyncQueued = false;
+
+function isCloudActive() {
+  return Boolean(cloudSession && cloudSession.empresa && cloudSession.perfil);
+}
 
 const ROLE_CONFIG = {
   admin_master: {
@@ -104,6 +122,21 @@ function clearSession() {
 }
 
 function getLoggedUser() {
+  if (isCloudActive()) {
+    const p = cloudSession.perfil;
+    return {
+      id: p.id,
+      empresaId: cloudSession.empresa.id,
+      nome: p.nome || 'Usuário',
+      login: p.email || '',
+      email: p.email || '',
+      perfil: p.role === 'admin' ? 'admin' : (p.frota_perfil || 'operador'),
+      role: p.role || 'operador',
+      frotaPerfil: p.frota_perfil || 'operador',
+      ativo: p.ativo !== false,
+      cloud: true
+    };
+  }
   const sess = getSession();
   if (!sess || typeof platformState === 'undefined') return null;
   const user = platformState.usuarios.find(u => u.id === sess.userId && u.ativo !== false);
@@ -111,6 +144,9 @@ function getLoggedUser() {
 }
 
 function getCurrentEmpresa() {
+  if (isCloudActive()) {
+    return platformState?.empresas?.[0] || cloudSession.empresa || null;
+  }
   const sess = getSession();
   const user = getLoggedUser();
   if (!user || typeof platformState === 'undefined') return null;
@@ -2264,6 +2300,23 @@ function syncActiveCompanyRef() {
 }
 
 async function saveState() {
+  if (isCloudActive()) {
+    const empId = cloudSession.empresa.id;
+    if (cloudSession.empresaRef) {
+      cloudSession.empresaRef.dados = state;
+    }
+    try {
+      localStorage.setItem(`frotacontrol_cloud_cache_${empId}`, JSON.stringify(state));
+    } catch (e) {
+      console.warn('Erro ao salvar cache nuvem local', e);
+    }
+    if (!_cloudSyncSuspend) {
+      scheduleCloudSyncToSupabase();
+    }
+    pushFrotaStatusToKanbanyBridge();
+    return;
+  }
+
   platformState.dataEpoch = DATA_EPOCH;
   platformState.updatedAt = new Date().toISOString();
   try {
@@ -2288,6 +2341,10 @@ async function saveState() {
 }
 
 async function syncFromServer(isInitial = false) {
+  if (isCloudActive()) {
+    updateSyncBadge(Boolean(cloudSession.online));
+    return;
+  }
   if (window.location.protocol === 'file:') {
     updateSyncBadge(false);
     return;
@@ -2323,6 +2380,12 @@ function updateSyncBadge(online) {
   const box = document.getElementById('sync-status');
   const text = document.getElementById('sync-text');
   if (!box || !text) return;
+  if (isCloudActive()) {
+    const cloudOk = cloudSession.online !== false;
+    box.classList.toggle('online', cloudOk);
+    text.textContent = cloudOk ? 'Nuvem Supabase (Online)' : 'Nuvem (Cache Local)';
+    return;
+  }
   if (online) {
     box.classList.add('online');
     text.textContent = 'Rede Online (Sync)';
@@ -2895,6 +2958,37 @@ function applyKanbanyBridgeDemands(rawCargasFrota, { saveIfChanged = true } = {}
 }
 
 async function syncKanbanyBridge(showNotice = false) {
+  if (isCloudActive() && fcSbClient) {
+    try {
+      const empId = cloudSession.empresa.id;
+      const { data: dbCargas, error } = await fcSbClient
+        .from('cargas')
+        .select('id, numero_sequencial, pedido, status, cliente, origem, destino, vinculo, placa, carreta, composicoes, tipo_veiculo, tecnologia, motorista_nome, motorista_cpf, dt_carregamento, dt_descarga, obs, ordem_ts, empresa_id')
+        .eq('empresa_id', empId)
+        .eq('vinculo', 'FROTA')
+        .order('ordem_ts', { ascending: false });
+      if (error) throw error;
+      const mapped = (dbCargas || []).map(cargaCloudRowToBridgeItem);
+      kanbanyBridgeCache.connected = true;
+      kanbanyBridgeCache.updatedAt = new Date().toISOString();
+      kanbanyBridgeCache.cargasUpdatedAt = kanbanyBridgeCache.updatedAt;
+      kanbanyBridgeCache.cargasFrota = mapped;
+      applyKanbanyBridgeDemands(mapped, { saveIfChanged: true });
+      writeLocalKanbanyBridge({
+        cargasFrota: mapped,
+        frotaStatus: buildFrotaStatusSnapshotForKanbany(),
+        updatedAt: kanbanyBridgeCache.updatedAt
+      });
+      if (!activeModal && getLoggedUser() && currentView === 'painel') renderHeaderAndToolbar();
+      if (showNotice) {
+        showToast(`Ponte Kanbany (Supabase) sincronizada (${getKanbanyAllocatedDemands().length} demandas ativas).`);
+      }
+      return;
+    } catch (err) {
+      console.warn('Sync Kanbany Supabase:', err);
+    }
+  }
+
   const localSnap = readLocalKanbanyBridge();
   if (localSnap && Array.isArray(localSnap.cargasFrota)) {
     kanbanyBridgeCache.cargasUpdatedAt = localSnap.cargasUpdatedAt || localSnap.updatedAt || null;
@@ -2955,11 +3049,979 @@ function initKanbanyBridge() {
   syncKanbanyBridge(false);
 }
 
-function handleLoginSubmit(e) {
+// ============================================================
+// MÓDULO DE NUVEM SUPABASE (MULTI-EMPRESA + AUTH + REALTIME)
+// ============================================================
+function cargaCloudRowToBridgeItem(c) {
+  return {
+    id: String(c.id),
+    numeroSequencial: c.numero_sequencial,
+    pedido: c.pedido || '',
+    status: c.status || 'programacao',
+    cliente: c.cliente || '',
+    origem: c.origem || '',
+    destino: c.destino || '',
+    vinculo: c.vinculo || 'FROTA',
+    placa: c.placa || '',
+    carreta: c.carreta || '',
+    composicoes: Array.isArray(c.composicoes) ? c.composicoes : [],
+    tipoVeiculo: c.tipo_veiculo || '',
+    tecnologia: c.tecnologia || '',
+    motoristaNome: c.motorista_nome || '',
+    motoristaCpf: c.motorista_cpf || '',
+    dtCarregamento: c.dt_carregamento || '',
+    dtDescarga: c.dt_descarga || '',
+    obs: c.obs || '',
+    ordemTs: c.ordem_ts || 0,
+    empresaId: c.empresa_id || ''
+  };
+}
+
+function driverToCloudRow(m, empId) {
+  return {
+    empresa_id: empId,
+    id: String(m.id),
+    nome: String(m.nome || 'Motorista'),
+    cnh: String(m.cnh || 'E'),
+    telefone: String(m.telefone || ''),
+    status: ['disponivel', 'folga', 'ferias'].includes(m.status) ? m.status : 'disponivel',
+    ultima_folga_em: m.ultimaFolgaEm || null,
+    folga_inicio_em: m.folgaInicioEm || null,
+    ferias_inicio_em: m.feriasInicioEm || null,
+    ferias_fim_prevista: String(m.feriasFimPrevista || ''),
+    registros_tempo: Array.isArray(m.registrosTempo) ? m.registrosTempo : [],
+    compromissos: Array.isArray(m.compromissos) ? m.compromissos : [],
+    obs: String(m.obs || ''),
+    gr: m.gr && typeof m.gr === 'object' ? m.gr : {},
+    updated_at: new Date().toISOString()
+  };
+}
+
+function cloudRowToDriver(r) {
+  return {
+    id: r.id,
+    nome: r.nome || 'Motorista',
+    cnh: r.cnh || 'E',
+    telefone: r.telefone || '',
+    status: r.status || 'disponivel',
+    ultimaFolgaEm: r.ultima_folga_em || null,
+    folgaInicioEm: r.folga_inicio_em || null,
+    feriasInicioEm: r.ferias_inicio_em || null,
+    feriasFimPrevista: r.ferias_fim_prevista || '',
+    registrosTempo: Array.isArray(r.registros_tempo) ? r.registros_tempo : [],
+    compromissos: Array.isArray(r.compromissos) ? r.compromissos : [],
+    obs: r.obs || '',
+    gr: r.gr || {}
+  };
+}
+
+function cavaloToCloudRow(c, empId) {
+  return {
+    empresa_id: empId,
+    id: String(c.id),
+    placa: String(c.placa || '').toUpperCase(),
+    modelo: String(c.modelo || ''),
+    especificacao: String(c.especificacao || 'Convencional'),
+    detalhes_preparado: String(c.detalhesPreparado || ''),
+    status: c.status === 'manutencao' ? 'manutencao' : 'disponivel',
+    motorista_id: c.motoristaId || null,
+    doc_vencimento: String(c.docVencimento || ''),
+    manutencao_desde: c.manutencaoDesde || null,
+    ultima_manutencao_em: c.ultimaManutencaoEm || null,
+    solicitacao_manutencao: c.solicitacaoManutencao || null,
+    manutencao_ativa: c.manutencaoAtiva || null,
+    historico_manutencao: Array.isArray(c.historicoManutencao) ? c.historicoManutencao : [],
+    obs: String(c.obs || ''),
+    gr: c.gr && typeof c.gr === 'object' ? c.gr : {},
+    updated_at: new Date().toISOString()
+  };
+}
+
+function cloudRowToCavalo(r) {
+  return {
+    id: r.id,
+    placa: r.placa || '',
+    modelo: r.modelo || '',
+    especificacao: r.especificacao || 'Convencional',
+    detalhesPreparado: r.detalhes_preparado || '',
+    status: r.status || 'disponivel',
+    motoristaId: r.motorista_id || null,
+    docVencimento: r.doc_vencimento || '',
+    manutencaoDesde: r.manutencao_desde || null,
+    ultimaManutencaoEm: r.ultima_manutencao_em || null,
+    solicitacaoManutencao: r.solicitacao_manutencao || null,
+    manutencaoAtiva: r.manutencao_ativa || null,
+    historicoManutencao: Array.isArray(r.historico_manutencao) ? r.historico_manutencao : [],
+    obs: r.obs || '',
+    gr: r.gr || {}
+  };
+}
+
+function vehicleToCloudRow(v, empId) {
+  return {
+    empresa_id: empId,
+    id: String(v.id),
+    categoria: String(v.categoria || 'Carreta'),
+    tipo_bau: String(v.tipoBau || 'Baú Convencional'),
+    bitrem_posicao: String(v.bitremPosicao || ''),
+    bitrem_par_id: v.bitremParId || null,
+    subtipo: String(v.subtipo || ''),
+    placa: String(v.placa || '').toUpperCase(),
+    status: ['vazia', 'carregada', 'em_viagem'].includes(v.status) ? v.status : 'vazia',
+    local_atual: String(v.localAtual || ''),
+    doc_vencimento: String(v.docVencimento || ''),
+    manutencao: Boolean(v.manutencao),
+    manutencao_desde: v.manutencaoDesde || null,
+    ultima_manutencao_em: v.ultimaManutencaoEm || null,
+    solicitacao_manutencao: v.solicitacaoManutencao || null,
+    manutencao_ativa: v.manutencaoAtiva || null,
+    historico_manutencao: Array.isArray(v.historicoManutencao) ? v.historicoManutencao : [],
+    obs: String(v.obs || ''),
+    cavalo_id: v.cavaloId || null,
+    motorista_id: v.motoristaId || null,
+    carga: v.carga || null,
+    gr: v.gr && typeof v.gr === 'object' ? v.gr : {},
+    kanbany_carga_id: v.carga?.kanbanyCargaId ? String(v.carga.kanbanyCargaId) : null,
+    updated_at: new Date().toISOString()
+  };
+}
+
+function cloudRowToVehicle(r) {
+  return {
+    id: r.id,
+    categoria: r.categoria || 'Carreta',
+    tipoBau: r.tipo_bau || 'Baú Convencional',
+    bitremPosicao: r.bitrem_posicao || '',
+    bitremParId: r.bitrem_par_id || null,
+    subtipo: r.subtipo || '',
+    placa: r.placa || '',
+    status: r.status || 'vazia',
+    localAtual: r.local_atual || '',
+    docVencimento: r.doc_vencimento || '',
+    manutencao: Boolean(r.manutencao),
+    manutencaoDesde: r.manutencao_desde || null,
+    ultimaManutencaoEm: r.ultima_manutencao_em || null,
+    solicitacaoManutencao: r.solicitacao_manutencao || null,
+    manutencaoAtiva: r.manutencao_ativa || null,
+    historicoManutencao: Array.isArray(r.historico_manutencao) ? r.historico_manutencao : [],
+    obs: r.obs || '',
+    cavaloId: r.cavalo_id || null,
+    motoristaId: r.motorista_id || null,
+    carga: r.carga || null,
+    gr: r.gr || {}
+  };
+}
+
+function fornecedorToCloudRow(f, empId) {
+  return {
+    empresa_id: empId,
+    id: String(f.id),
+    nome: String(f.nome || 'Fornecedor'),
+    cnpj: String(f.cnpj || ''),
+    contato: String(f.contato || ''),
+    telefone: String(f.telefone || ''),
+    categoria: String(f.categoria || 'Peças Gerais'),
+    prazo_padrao_dias: Math.max(0, Number(f.prazoPadraoDias) || 2),
+    obs: String(f.obs || ''),
+    updated_at: new Date().toISOString()
+  };
+}
+
+function cloudRowToFornecedor(r) {
+  return {
+    id: r.id,
+    nome: r.nome || 'Fornecedor',
+    cnpj: r.cnpj || '',
+    contato: r.contato || '',
+    telefone: r.telefone || '',
+    categoria: r.categoria || 'Peças Gerais',
+    prazoPadraoDias: Number(r.prazo_padrao_dias ?? 2),
+    obs: r.obs || ''
+  };
+}
+
+function compraToCloudRow(c, empId) {
+  return {
+    empresa_id: empId,
+    id: String(c.id),
+    numero: String(c.numero || ''),
+    kind: String(c.kind || 'veiculo'),
+    unit_id: String(c.unitId || ''),
+    placa_label: String(c.placaLabel || ''),
+    servico_id: String(c.servicoId || ''),
+    servico_desc: String(c.servicoDesc || ''),
+    item: String(c.item || 'Peça / Insumo'),
+    categoria_peca: String(c.categoriaPeca || ''),
+    quantidade: Math.max(1, Number(c.quantidade) || 1),
+    unidade: String(c.unidade || 'Un'),
+    urgencia: String(c.urgencia || 'normal'),
+    status: String(c.status || 'solicitada'),
+    solicitada_em: c.solicitadaEm || null,
+    solicitado_por: String(c.solicitadoPor || ''),
+    cotacoes: Array.isArray(c.cotacoes) ? c.cotacoes : [],
+    fornecedor_id: String(c.fornecedorId || ''),
+    fornecedor_nome: String(c.fornecedorNome || ''),
+    valor_aprovado: Number(c.valorAprovado || 0),
+    aprovada_em: c.aprovadaEm || null,
+    aprovada_por: String(c.aprovadaPor || ''),
+    transito_em: c.transitoEm || null,
+    previsao_entrega: String(c.previsaoEntrega || ''),
+    entregue_em: c.entregueEm || null,
+    recebido_por: String(c.recebidoPor || ''),
+    nf_numero: String(c.nfNumero || ''),
+    obs: String(c.obs || ''),
+    updated_at: new Date().toISOString()
+  };
+}
+
+function cloudRowToCompra(r) {
+  return {
+    id: r.id,
+    numero: r.numero || '',
+    kind: r.kind || 'veiculo',
+    unitId: r.unit_id || '',
+    placaLabel: r.placa_label || '',
+    servicoId: r.servico_id || '',
+    servicoDesc: r.servico_desc || '',
+    item: r.item || '',
+    categoriaPeca: r.categoria_peca || '',
+    quantidade: Number(r.quantidade || 1),
+    unidade: r.unidade || 'Un',
+    urgencia: r.urgencia || 'normal',
+    status: r.status || 'solicitada',
+    solicitadaEm: r.solicitada_em || null,
+    solicitadoPor: r.solicitado_por || '',
+    cotacoes: Array.isArray(r.cotacoes) ? r.cotacoes : [],
+    fornecedorId: r.fornecedor_id || '',
+    fornecedorNome: r.fornecedor_nome || '',
+    valorAprovado: Number(r.valor_aprovado || 0),
+    aprovadaEm: r.aprovada_em || null,
+    aprovadaPor: r.aprovada_por || '',
+    transitoEm: r.transito_em || null,
+    previsaoEntrega: r.previsao_entrega || '',
+    entregueEm: r.entregue_em || null,
+    recebidoPor: r.recebido_por || '',
+    nfNumero: r.nf_numero || '',
+    obs: r.obs || ''
+  };
+}
+
+function seToCloudRow(se, empId) {
+  return {
+    empresa_id: empId,
+    id: String(se.id),
+    numero: String(se.numero || ''),
+    motorista_id: String(se.motoristaId || ''),
+    motorista_nome: String(se.motoristaNome || ''),
+    status_origem: se.statusOrigem === 'ferias' ? 'ferias' : 'folga',
+    motivo: String(se.motivo || ''),
+    urgencia: String(se.urgencia || 'alta'),
+    veiculo_id: String(se.veiculoId || ''),
+    veiculo_label: String(se.veiculoLabel || ''),
+    solicitado_em: se.solicitadoEm || null,
+    solicitado_por: String(se.solicitadoPor || ''),
+    solicitado_por_nome: String(se.solicitadoPorNome || ''),
+    status: String(se.status || 'pendente'),
+    decidido_em: se.decididoEm || null,
+    decidido_por: String(se.decididoPor || ''),
+    decisao_obs: String(se.decisaoObs || ''),
+    updated_at: new Date().toISOString()
+  };
+}
+
+function cloudRowToSe(r) {
+  return {
+    id: r.id,
+    numero: r.numero || '',
+    motoristaId: r.motorista_id || '',
+    motoristaNome: r.motorista_nome || '',
+    statusOrigem: r.status_origem || 'folga',
+    motivo: r.motivo || '',
+    urgencia: r.urgencia || 'alta',
+    veiculoId: r.veiculo_id || '',
+    veiculoLabel: r.veiculo_label || '',
+    solicitadoEm: r.solicitado_em || null,
+    solicitadoPor: r.solicitado_por || '',
+    solicitadoPorNome: r.solicitado_por_nome || '',
+    status: r.status || 'pendente',
+    decididoEm: r.decidido_em || null,
+    decididoPor: r.decidido_por || '',
+    decisaoObs: r.decisao_obs || ''
+  };
+}
+
+function buildCloudMappedUsers(perfis, empId) {
+  return (perfis || []).map(p => ({
+    id: p.id,
+    empresaId: empId,
+    nome: p.nome || 'Usuário',
+    login: p.email || '',
+    email: p.email || '',
+    cpf: p.cpf || '',
+    perfil: p.role === 'admin' ? 'admin' : (p.frota_perfil || 'operador'),
+    role: p.role || 'operador',
+    frotaPerfil: p.frota_perfil || 'operador',
+    ativo: p.ativo !== false,
+    cloud: true
+  }));
+}
+
+function switchAuthTab(tab) {
+  const mode = ['login', 'empresa', 'convite'].includes(tab) ? tab : 'login';
+  document.getElementById('tab-auth-login')?.classList.toggle('active', mode === 'login');
+  document.getElementById('tab-auth-empresa')?.classList.toggle('active', mode === 'empresa');
+  document.getElementById('tab-auth-convite')?.classList.toggle('active', mode === 'convite');
+
+  document.getElementById('login-form')?.classList.toggle('hidden', mode !== 'login');
+  document.getElementById('signup-company-form')?.classList.toggle('hidden', mode !== 'empresa');
+  document.getElementById('signup-invite-form')?.classList.toggle('hidden', mode !== 'convite');
+  document.getElementById('fc-onboarding-box')?.classList.add('hidden');
+  document.getElementById('fc-auth-tabs')?.classList.remove('hidden');
+  document.getElementById('login-hint-box')?.classList.toggle('hidden', mode !== 'login');
+}
+
+function setCloudAuthFeedback(errId, okId, message = '', isError = true) {
+  const errEl = document.getElementById(errId);
+  const okEl = document.getElementById(okId);
+  if (errEl) {
+    errEl.textContent = isError && message ? message : '';
+    errEl.classList.toggle('hidden', !(isError && message));
+  }
+  if (okEl) {
+    okEl.textContent = !isError && message ? message : '';
+    okEl.classList.toggle('hidden', !(!isError && message));
+  }
+}
+
+function showCloudOnboardingScreen(authUser) {
+  const loginScreen = document.getElementById('login-screen');
+  const appShell = document.getElementById('app-shell');
+  loginScreen?.classList.remove('hidden');
+  appShell?.classList.add('hidden');
+
+  document.getElementById('fc-auth-tabs')?.classList.add('hidden');
+  document.getElementById('login-form')?.classList.add('hidden');
+  document.getElementById('signup-company-form')?.classList.add('hidden');
+  document.getElementById('signup-invite-form')?.classList.add('hidden');
+  document.getElementById('login-hint-box')?.classList.add('hidden');
+  document.getElementById('fc-onboarding-box')?.classList.remove('hidden');
+  const msgEl = document.getElementById('fc-onboarding-msg');
+  if (msgEl) {
+    msgEl.innerHTML = `Conta <strong>${escapeHtml(authUser?.email || '')}</strong> autenticada! Crie sua empresa ou informe o código de convite da sua equipe.`;
+  }
+}
+
+async function fetchCloudProfileAndCompany(authUser) {
+  if (!fcSbClient || !authUser) return null;
+  const { data: perfil, error: errPerf } = await fcSbClient
+    .from('perfis')
+    .select('id, empresa_id, nome, cpf, email, role, frota_perfil, foto_url, ativo')
+    .eq('id', authUser.id)
+    .maybeSingle();
+  if (errPerf) return { error: errPerf };
+  if (!perfil || perfil.ativo === false) return { perfil: null };
+
+  const { data: emp, error: errEmp } = await fcSbClient
+    .from('empresas')
+    .select('id, nome, cnpj, codigo_convite, plano, status_assinatura, limite_usuarios, limite_cards, trial_ate, pago_ate, ativo')
+    .eq('id', perfil.empresa_id)
+    .maybeSingle();
+  if (errEmp || !emp) return { error: errEmp || new Error('Empresa não encontrada') };
+  return { perfil, emp };
+}
+
+async function initializeCloudSession(authUser) {
+  if (!fcSbClient || !authUser) return false;
+  const res = await fetchCloudProfileAndCompany(authUser);
+  if (res?.error) {
+    const msg = String(res.error.message || '');
+    setCloudAuthFeedback('login-error', 'login-success',
+      msg.includes('frota_') || msg.includes('perfis')
+        ? 'Banco Supabase conectado, mas execute o script frota_supabase_setup.sql no SQL Editor.'
+        : `Erro ao conectar no Supabase: ${msg}`,
+      true
+    );
+    return false;
+  }
+  if (!res?.perfil) {
+    cloudSession = { authUser, empresa: null, perfil: null, online: true };
+    showCloudOnboardingScreen(authUser);
+    return false;
+  }
+
+  cloudSession = {
+    authUser,
+    empresa: res.emp,
+    perfil: res.perfil,
+    membros: [],
+    convites: [],
+    loadedIds: {
+      motoristas: new Set(),
+      cavalos: new Set(),
+      veiculos: new Set(),
+      fornecedores: new Set(),
+      compras: new Set(),
+      se: new Set(),
+      historico: new Set()
+    },
+    realtimeChannel: null,
+    online: true
+  };
+
+  await loadCloudCompanyData({ quiet: true });
+  subscribeCloudRealtime(res.emp.id);
+
+  currentModule = 'home';
+  currentView = 'home';
+  lastActiveModule = 'home';
+  subpanelsExpanded = false;
+  subpanelFilter = 'todos';
+  searchTerm = '';
+  applyAuthVisibility();
+  updateSyncBadge(true);
+  renderAll();
+  return true;
+}
+
+async function loadCloudCompanyData({ quiet = false } = {}) {
+  if (!isCloudActive() || !fcSbClient) return false;
+  const empId = cloudSession.empresa.id;
+
+  try {
+    const isCompanyAdmin = cloudSession.perfil.role === 'admin';
+    const [
+      empRes, perfRes, convRes,
+      motRes, cavRes, vehRes, fornRes, cmpRes, seRes, histRes, cfgRes, cargasRes
+    ] = await Promise.all([
+      fcSbClient.from('empresas').select('id, nome, cnpj, codigo_convite, plano, status_assinatura, limite_usuarios, limite_cards, trial_ate, pago_ate, ativo').eq('id', empId).maybeSingle(),
+      fcSbClient.from('perfis').select('id, empresa_id, nome, cpf, email, role, frota_perfil, ativo').eq('empresa_id', empId).order('created_at', { ascending: true }),
+      isCompanyAdmin
+        ? fcSbClient.from('convites').select('id, email, nome, cpf, role, frota_perfil, usado, created_at').eq('empresa_id', empId).eq('usado', false).order('created_at', { ascending: false })
+        : Promise.resolve({ data: [] }),
+      fcSbClient.from('frota_motoristas').select('*').eq('empresa_id', empId),
+      fcSbClient.from('frota_cavalos').select('*').eq('empresa_id', empId),
+      fcSbClient.from('frota_veiculos_carga').select('*').eq('empresa_id', empId),
+      fcSbClient.from('frota_fornecedores').select('*').eq('empresa_id', empId),
+      fcSbClient.from('frota_compras').select('*').eq('empresa_id', empId),
+      fcSbClient.from('frota_solicitacoes_especiais').select('*').eq('empresa_id', empId),
+      fcSbClient.from('frota_historico').select('*').eq('empresa_id', empId).order('created_at', { ascending: false }).limit(250),
+      fcSbClient.from('frota_config').select('*').eq('empresa_id', empId).maybeSingle(),
+      fcSbClient.from('cargas').select('id, numero_sequencial, pedido, status, cliente, origem, destino, vinculo, placa, carreta, composicoes, tipo_veiculo, tecnologia, motorista_nome, motorista_cpf, dt_carregamento, dt_descarga, obs, ordem_ts, empresa_id').eq('empresa_id', empId).eq('vinculo', 'FROTA').order('ordem_ts', { ascending: false })
+    ]);
+
+    const firstErr = [motRes, cavRes, vehRes, fornRes, cmpRes, seRes, histRes].find(r => r && r.error)?.error;
+    if (firstErr) throw firstErr;
+
+    if (empRes.data) cloudSession.empresa = empRes.data;
+    if (Array.isArray(perfRes.data)) {
+      cloudSession.membros = perfRes.data;
+      const selfPerf = perfRes.data.find(p => p.id === cloudSession.authUser.id);
+      if (selfPerf) cloudSession.perfil = selfPerf;
+    }
+    if (Array.isArray(convRes.data)) {
+      cloudSession.convites = convRes.data;
+    }
+
+    const motoristas = (motRes.data || []).map(cloudRowToDriver);
+    const cavalos = (cavRes.data || []).map(cloudRowToCavalo);
+    const veiculosCarga = (vehRes.data || []).map(cloudRowToVehicle);
+    const fornecedores = (fornRes.data || []).map(cloudRowToFornecedor);
+    const compras = (cmpRes.data || []).map(cloudRowToCompra);
+    const solicitacoesEspeciais = (seRes.data || []).map(cloudRowToSe);
+
+    const histRows = histRes.data || [];
+    const historico = histRows.filter(h => h.tipo_registro === 'operacional').map(h => h.payload);
+    const grHistorico = histRows.filter(h => h.tipo_registro === 'gr').map(h => h.payload);
+    const comprasHistorico = histRows.filter(h => h.tipo_registro === 'compras').map(h => h.payload);
+
+    const cfgRow = cfgRes.data || null;
+    const loadedState = normalizeState({
+      updatedAt: new Date().toISOString(),
+      motoristas,
+      cavalos,
+      veiculosCarga,
+      fornecedores,
+      compras,
+      solicitacoesEspeciais,
+      historico,
+      grHistorico,
+      comprasHistorico,
+      kanbanyTransitions: cfgRow?.kanbany_transitions || {},
+      rastreamentoConfig: cfgRow?.rastreamento_config || undefined
+    });
+
+    cloudSession.loadedIds = {
+      motoristas: new Set(motoristas.map(x => String(x.id))),
+      cavalos: new Set(cavalos.map(x => String(x.id))),
+      veiculos: new Set(veiculosCarga.map(x => String(x.id))),
+      fornecedores: new Set(fornecedores.map(x => String(x.id))),
+      compras: new Set(compras.map(x => String(x.id))),
+      se: new Set(solicitacoesEspeciais.map(x => String(x.id))),
+      historico: new Set(histRows.map(x => String(x.id)))
+    };
+
+    const empObj = {
+      id: cloudSession.empresa.id,
+      nome: cloudSession.empresa.nome,
+      cnpj: cloudSession.empresa.cnpj || '',
+      codigo_convite: cloudSession.empresa.codigo_convite || '',
+      plano: cloudSession.empresa.plano || 'trial',
+      status_assinatura: cloudSession.empresa.status_assinatura || 'trial',
+      ativa: cloudSession.empresa.ativo !== false,
+      dados: loadedState,
+      cloud: true
+    };
+    cloudSession.empresaRef = empObj;
+    cloudSession.online = true;
+
+    _cloudSyncSuspend = true;
+    try {
+      platformState = {
+        dataEpoch: DATA_EPOCH,
+        updatedAt: new Date().toISOString(),
+        empresas: [empObj],
+        usuarios: buildCloudMappedUsers(cloudSession.membros, empId)
+      };
+      syncActiveCompanyRef();
+
+      if (Array.isArray(cargasRes.data)) {
+        const mappedCargas = cargasRes.data.map(cargaCloudRowToBridgeItem);
+        kanbanyBridgeCache.connected = true;
+        kanbanyBridgeCache.cargasFrota = mappedCargas;
+        applyKanbanyBridgeDemands(mappedCargas, { saveIfChanged: false });
+      }
+      localStorage.setItem(`frotacontrol_cloud_cache_${empId}`, JSON.stringify(state));
+    } finally {
+      _cloudSyncSuspend = false;
+    }
+
+    updateSyncBadge(true);
+    if (!activeModal && getLoggedUser()) renderAll();
+    if (!quiet) showToast('Dados sincronizados com o Supabase!');
+    return true;
+  } catch (err) {
+    cloudSession.online = false;
+    updateSyncBadge(false);
+    console.warn('Erro ao carregar dados do Supabase:', err);
+    if (!quiet) showToast(`Falha na nuvem: ${err.message || err}`);
+    return false;
+  }
+}
+
+function scheduleCloudSyncToSupabase() {
+  clearTimeout(_cloudSyncTimer);
+  _cloudSyncTimer = setTimeout(() => {
+    syncCloudChangesToSupabase();
+  }, 160);
+}
+
+async function syncCloudTableDiff(tableName, rows, loadedSet, empId, clearAll = false) {
+  const currentIds = new Set(rows.map(r => String(r.id)));
+  if (rows.length > 0) {
+    const { error } = await fcSbClient.from(tableName).upsert(rows, { onConflict: 'empresa_id,id' });
+    if (error) throw error;
+  }
+  if (clearAll && currentIds.size === 0) {
+    const { error } = await fcSbClient.from(tableName).delete().eq('empresa_id', empId);
+    if (error) throw error;
+  } else {
+    const toDelete = Array.from(loadedSet || []).filter(id => !currentIds.has(id));
+    if (toDelete.length > 0) {
+      const { error } = await fcSbClient.from(tableName).delete().eq('empresa_id', empId).in('id', toDelete);
+      if (error) throw error;
+    }
+  }
+  return currentIds;
+}
+
+async function syncCloudChangesToSupabase({ clearAll = false } = {}) {
+  if (!isCloudActive() || !fcSbClient) return;
+  if (_cloudSyncInProgress) {
+    _cloudSyncQueued = true;
+    return;
+  }
+  _cloudSyncInProgress = true;
+  const empId = cloudSession.empresa.id;
+
+  try {
+    const motRows = (state.motoristas || []).map(m => driverToCloudRow(m, empId));
+    const cavRows = (state.cavalos || []).map(c => cavaloToCloudRow(c, empId));
+    const vehRows = (state.veiculosCarga || []).map(v => vehicleToCloudRow(v, empId));
+    const fornRows = (state.fornecedores || []).map(f => fornecedorToCloudRow(f, empId));
+    const cmpRows = (state.compras || []).map(c => compraToCloudRow(c, empId));
+    const seRows = (state.solicitacoesEspeciais || []).map(se => seToCloudRow(se, empId));
+
+    const allHist = [];
+    const seenHist = new Set();
+    const pushHist = (arr, tipo) => {
+      (arr || []).slice(0, 80).forEach(h => {
+        if (!h?.id) return;
+        const hId = `${tipo}_${h.id}`;
+        if (seenHist.has(hId)) return;
+        seenHist.add(hId);
+        allHist.push({
+          empresa_id: empId,
+          id: hId,
+          tipo_registro: tipo,
+          payload: h
+        });
+      });
+    };
+    pushHist(state.historico, 'operacional');
+    pushHist(state.grHistorico, 'gr');
+    pushHist(state.comprasHistorico, 'compras');
+
+    cloudSession.loadedIds.motoristas = await syncCloudTableDiff('frota_motoristas', motRows, cloudSession.loadedIds.motoristas, empId, clearAll);
+    cloudSession.loadedIds.cavalos = await syncCloudTableDiff('frota_cavalos', cavRows, cloudSession.loadedIds.cavalos, empId, clearAll);
+    cloudSession.loadedIds.veiculos = await syncCloudTableDiff('frota_veiculos_carga', vehRows, cloudSession.loadedIds.veiculos, empId, clearAll);
+    cloudSession.loadedIds.fornecedores = await syncCloudTableDiff('frota_fornecedores', fornRows, cloudSession.loadedIds.fornecedores, empId, clearAll);
+    cloudSession.loadedIds.compras = await syncCloudTableDiff('frota_compras', cmpRows, cloudSession.loadedIds.compras, empId, clearAll);
+    cloudSession.loadedIds.se = await syncCloudTableDiff('frota_solicitacoes_especiais', seRows, cloudSession.loadedIds.se, empId, clearAll);
+
+    if (clearAll) {
+      await fcSbClient.from('frota_historico').delete().eq('empresa_id', empId);
+      cloudSession.loadedIds.historico = new Set();
+    } else if (allHist.length > 0) {
+      const newHist = allHist.filter(h => !cloudSession.loadedIds.historico.has(h.id));
+      if (newHist.length > 0) {
+        const { error } = await fcSbClient.from('frota_historico').upsert(newHist, { onConflict: 'empresa_id,id' });
+        if (error) throw error;
+        newHist.forEach(h => cloudSession.loadedIds.historico.add(h.id));
+      }
+    }
+
+    const { error: errCfg } = await fcSbClient.from('frota_config').upsert({
+      empresa_id: empId,
+      rastreamento_config: state.rastreamentoConfig || {},
+      kanbany_transitions: state.kanbanyTransitions || {},
+      updated_at: new Date().toISOString()
+    }, { onConflict: 'empresa_id' });
+    if (errCfg) throw errCfg;
+
+    cloudSession.online = true;
+    updateSyncBadge(true);
+  } catch (err) {
+    cloudSession.online = false;
+    updateSyncBadge(false);
+    const msg = String(err?.message || err || '');
+    console.warn('Erro ao sincronizar com Supabase:', msg);
+    if (msg.includes('Bloqueio')) {
+      alert(msg);
+      await loadCloudCompanyData({ quiet: true });
+    } else {
+      showToast(`Erro ao gravar na nuvem: ${msg}`);
+    }
+  } finally {
+    _cloudSyncInProgress = false;
+    if (_cloudSyncQueued) {
+      _cloudSyncQueued = false;
+      scheduleCloudSyncToSupabase();
+    }
+  }
+}
+
+let _cloudRealtimeReloadTimer = null;
+function unsubscribeCloudRealtime() {
+  if (cloudSession?.realtimeChannel && fcSbClient) {
+    try { fcSbClient.removeChannel(cloudSession.realtimeChannel); } catch (_) {}
+    cloudSession.realtimeChannel = null;
+  }
+}
+
+function subscribeCloudRealtime(empId) {
+  if (!fcSbClient || !empId || !cloudSession) return;
+  unsubscribeCloudRealtime();
+
+  const onDbChange = () => {
+    if (_cloudSyncInProgress) return;
+    clearTimeout(_cloudRealtimeReloadTimer);
+    _cloudRealtimeReloadTimer = setTimeout(() => {
+      if (isCloudActive() && !_cloudSyncInProgress) {
+        loadCloudCompanyData({ quiet: true });
+      }
+    }, 300);
+  };
+
+  const tables = [
+    'frota_veiculos_carga',
+    'frota_motoristas',
+    'frota_cavalos',
+    'frota_compras',
+    'frota_solicitacoes_especiais',
+    'frota_fornecedores',
+    'frota_config',
+    'cargas'
+  ];
+
+  let ch = fcSbClient.channel(`fc-empresa-${empId}`);
+  tables.forEach(tbl => {
+    ch = ch.on(
+      'postgres_changes',
+      { event: '*', schema: 'public', table: tbl, filter: `empresa_id=eq.${empId}` },
+      onDbChange
+    );
+  });
+  cloudSession.realtimeChannel = ch.subscribe();
+}
+
+async function handleCloudCompanySignup(e) {
   e.preventDefault();
-  const loginInput = document.getElementById('login-user').value.trim().toLowerCase();
+  if (!fcSbClient) {
+    setCloudAuthFeedback('reg-error', 'reg-success', 'Cliente Supabase não carregado. Verifique sua internet.', true);
+    return;
+  }
+  const empNome = document.getElementById('fc-reg-emp-nome')?.value.trim() || '';
+  const empCnpj = document.getElementById('fc-reg-emp-cnpj')?.value.trim() || '';
+  const userNome = document.getElementById('fc-reg-user-nome')?.value.trim() || '';
+  const email = document.getElementById('fc-reg-email')?.value.trim() || '';
+  const senha = document.getElementById('fc-reg-pass')?.value || '';
+
+  if (!empNome || !userNome || !email || senha.length < 6) {
+    setCloudAuthFeedback('reg-error', 'reg-success', 'Preencha todos os campos obrigatórios (senha mínima de 6 caracteres).', true);
+    return;
+  }
+
+  const btn = document.getElementById('btn-auth-empresa');
+  if (btn) { btn.disabled = true; btn.textContent = 'Criando empresa...'; }
+  setCloudAuthFeedback('reg-error', 'reg-success', '', true);
+
+  try {
+    const { data, error } = await fcSbClient.auth.signUp({
+      email,
+      password: senha,
+      options: {
+        data: {
+          signup_mode: 'nova_empresa',
+          nome: userNome,
+          empresa_nome: empNome,
+          empresa_cnpj: empCnpj
+        }
+      }
+    });
+    if (error) {
+      setCloudAuthFeedback('reg-error', 'reg-success', error.message, true);
+      return;
+    }
+    if (data?.session?.user) {
+      await initializeCloudSession(data.session.user);
+      showToast(`Empresa "${empNome}" criada e conectada!`);
+    } else {
+      setCloudAuthFeedback('reg-error', 'reg-success', 'Empresa criada! Confirme o e-mail enviado para você e faça login.', false);
+    }
+  } finally {
+    if (btn) { btn.disabled = false; btn.textContent = 'Criar Empresa na Nuvem'; }
+  }
+}
+
+async function handleCloudInviteSignup(e) {
+  e.preventDefault();
+  if (!fcSbClient) {
+    setCloudAuthFeedback('inv-error', 'inv-success', 'Cliente Supabase indisponível.', true);
+    return;
+  }
+  const codigo = (document.getElementById('fc-inv-codigo')?.value || '').trim().toUpperCase();
+  const cpf = document.getElementById('fc-inv-cpf')?.value.trim() || '';
+  const nome = document.getElementById('fc-inv-nome')?.value.trim() || '';
+  const email = document.getElementById('fc-inv-email')?.value.trim() || '';
+  const senha = document.getElementById('fc-inv-pass')?.value || '';
+
+  if (!codigo || !nome || !email || senha.length < 6) {
+    setCloudAuthFeedback('inv-error', 'inv-success', 'Preencha código, nome, e-mail e senha (mínimo 6 caracteres).', true);
+    return;
+  }
+
+  const btn = document.getElementById('btn-auth-convite');
+  if (btn) { btn.disabled = true; btn.textContent = 'Validando convite...'; }
+  setCloudAuthFeedback('inv-error', 'inv-success', '', true);
+
+  try {
+    const { data, error } = await fcSbClient.auth.signUp({
+      email,
+      password: senha,
+      options: {
+        data: {
+          signup_mode: 'convite',
+          codigo_convite: codigo,
+          nome,
+          cpf
+        }
+      }
+    });
+    if (error) {
+      setCloudAuthFeedback('inv-error', 'inv-success', error.message.includes('Código') ? 'Código de convite inválido ou empresa inativa.' : error.message, true);
+      return;
+    }
+    if (data?.session?.user) {
+      await initializeCloudSession(data.session.user);
+      showToast('Bem-vindo à equipe!');
+    } else {
+      setCloudAuthFeedback('inv-error', 'inv-success', 'Cadastro criado! Confirme seu e-mail para entrar na equipe.', false);
+    }
+  } finally {
+    if (btn) { btn.disabled = false; btn.textContent = 'Entrar com Convite'; }
+  }
+}
+
+async function handleCloudOnboardingEmpresa() {
+  if (!fcSbClient || !cloudSession?.authUser) return;
+  const nomeEmp = (document.getElementById('fc-onb-emp-nome')?.value || '').trim();
+  if (!nomeEmp) { showToast('Informe o nome da transportadora.'); return; }
+  const { error } = await fcSbClient.rpc('criar_empresa_inicial', {
+    p_empresa_nome: nomeEmp,
+    p_cnpj: '',
+    p_user_nome: cloudSession.authUser.user_metadata?.nome || cloudSession.authUser.email.split('@')[0]
+  });
+  if (error) { alert(error.message); return; }
+  await initializeCloudSession(cloudSession.authUser);
+  showToast('Empresa vinculada com sucesso!');
+}
+
+async function handleCloudOnboardingConvite() {
+  if (!fcSbClient || !cloudSession?.authUser) return;
+  const codigo = (document.getElementById('fc-onb-codigo')?.value || '').trim().toUpperCase();
+  if (!codigo) { showToast('Informe o código de convite.'); return; }
+  const { error } = await fcSbClient.rpc('aceitar_convite_empresa', {
+    p_codigo_convite: codigo,
+    p_user_nome: cloudSession.authUser.user_metadata?.nome || cloudSession.authUser.email.split('@')[0],
+    p_cpf: ''
+  });
+  if (error) { alert(error.message); return; }
+  await initializeCloudSession(cloudSession.authUser);
+  showToast('Equipe vinculada com sucesso!');
+}
+
+function copyCloudInviteCode() {
+  const code = cloudSession?.empresa?.codigo_convite || '';
+  if (!code) return;
+  navigator.clipboard?.writeText(code).catch(() => {});
+  showToast(`Código ${code} copiado!`);
+}
+
+function copyCloudInviteLink() {
+  const code = cloudSession?.empresa?.codigo_convite || '';
+  if (!code) return;
+  const baseUrl = window.location.origin + window.location.pathname;
+  const link = `${baseUrl}?convite=${encodeURIComponent(code)}`;
+  navigator.clipboard?.writeText(link).catch(() => {});
+  showToast('Link de convite copiado!');
+}
+
+async function regenerateCloudInviteCode() {
+  if (!isCloudActive() || !fcSbClient) return;
+  const { data, error } = await fcSbClient.rpc('regenerar_codigo_convite');
+  if (error) { alert(error.message); return; }
+  if (data) {
+    cloudSession.empresa.codigo_convite = data;
+    if (cloudSession.empresaRef) cloudSession.empresaRef.codigo_convite = data;
+    renderAll();
+    showToast(`Novo código de convite: ${data}`);
+  }
+}
+
+async function revokeCloudInvite(inviteId) {
+  if (!isCloudActive() || !fcSbClient) return;
+  const { error } = await fcSbClient.from('convites').delete().eq('id', inviteId);
+  if (error) { alert(error.message); return; }
+  cloudSession.convites = (cloudSession.convites || []).filter(c => String(c.id) !== String(inviteId));
+  renderAll();
+  showToast('Convite removido.');
+}
+
+let _fcAuthInitialized = false;
+async function initSupabaseAuthOnBoot() {
+  if (_fcAuthInitialized) return;
+  _fcAuthInitialized = true;
+
+  try {
+    const params = new URLSearchParams(window.location.search);
+    const convParam = params.get('convite');
+    const modoParam = params.get('modo');
+    if (convParam) {
+      const cleanCode = convParam.trim().toUpperCase();
+      const invInput = document.getElementById('fc-inv-codigo');
+      const onbInput = document.getElementById('fc-onb-codigo');
+      if (invInput) invInput.value = cleanCode;
+      if (onbInput) onbInput.value = cleanCode;
+      switchAuthTab('convite');
+    } else if (modoParam === 'empresa' || modoParam === 'convite') {
+      switchAuthTab(modoParam);
+    }
+  } catch (_) {}
+
+  if (!fcSbClient) return;
+
+  fcSbClient.auth.onAuthStateChange(async (event, session) => {
+    if (event === 'PASSWORD_RECOVERY' && session?.user) {
+      await initializeCloudSession(session.user);
+      openModal('alterar_senha');
+      showToast('Defina sua nova senha nas Configurações.');
+    } else if (event === 'SIGNED_OUT' && isCloudActive()) {
+      unsubscribeCloudRealtime();
+      cloudSession = null;
+      platformState = loadPlatformState();
+      syncActiveCompanyRef();
+      applyAuthVisibility();
+      switchAuthTab('login');
+    }
+  });
+
+  try {
+    const { data, error } = await fcSbClient.auth.getSession();
+    if (!error && data?.session?.user) {
+      await initializeCloudSession(data.session.user);
+    }
+  } catch (err) {
+    console.warn('Sessão Supabase não inicializada:', err);
+  }
+}
+
+async function handleLoginSubmit(e) {
+  e.preventDefault();
+  const rawLogin = document.getElementById('login-user').value.trim();
+  const loginInput = rawLogin.toLowerCase();
   const passInput = document.getElementById('login-pass').value;
   const errEl = document.getElementById('login-error');
+  setCloudAuthFeedback('login-error', 'login-success', '', true);
+
+  // Se for e-mail, autentica no Supabase Auth (modo Nuvem Multi-Empresa)
+  if (loginInput.includes('@')) {
+    if (!fcSbClient) {
+      errEl.textContent = 'Cliente Supabase indisponível. Verifique sua conexão ou entre com usuário de teste local.';
+      errEl.classList.remove('hidden');
+      return;
+    }
+    const btn = document.getElementById('btn-auth-login');
+    if (btn) { btn.disabled = true; btn.textContent = 'Conectando...'; }
+    try {
+      const { data, error } = await fcSbClient.auth.signInWithPassword({ email: rawLogin, password: passInput });
+      if (error) {
+        const msg = error.message.includes('Invalid login')
+          ? 'E-mail ou senha incorretos.'
+          : (error.message.includes('Email not confirmed')
+            ? 'Confirme seu e-mail pelo link enviado antes de entrar.'
+            : error.message);
+        errEl.textContent = msg;
+        errEl.classList.remove('hidden');
+        return;
+      }
+      if (data?.user) {
+        const ok = await initializeCloudSession(data.user);
+        if (ok) {
+          showToast(`Bem-vindo(a), ${cloudSession.perfil?.nome || rawLogin}! (${cloudSession.empresa?.nome || 'Nuvem'})`);
+        }
+      }
+    } finally {
+      if (btn) { btn.disabled = false; btn.textContent = 'Entrar na Empresa'; }
+    }
+    return;
+  }
+
+  // Caso contrário, usa login de demonstração local (admin / lucas / gestor / etc.)
+  if (isCloudActive()) {
+    unsubscribeCloudRealtime();
+    cloudSession = null;
+    platformState = loadPlatformState();
+  }
 
   const user = platformState.usuarios.find(u => u.login.toLowerCase() === loginInput && u.senha === passInput);
   if (!user) {
@@ -2989,18 +4051,29 @@ function handleLoginSubmit(e) {
   searchTerm = '';
   syncActiveCompanyRef();
   applyAuthVisibility();
+  updateSyncBadge(serverOnline);
   renderAll();
   showToast(`Bem-vindo(a), ${user.nome}! (${empresa.nome})`);
 }
 
-function logout() {
+async function logout() {
+  const wasCloud = Boolean(cloudSession);
+  unsubscribeCloudRealtime();
+  cloudSession = null;
   clearSession();
+  if (wasCloud && fcSbClient) {
+    try { await fcSbClient.auth.signOut(); } catch (_) {}
+    platformState = loadPlatformState();
+    syncActiveCompanyRef();
+  }
   currentModule = 'home';
   currentView = 'home';
   subpanelsExpanded = false;
   closeUserDropdown();
   closeModal();
   applyAuthVisibility();
+  switchAuthTab('login');
+  updateSyncBadge(serverOnline);
 }
 
 function applyAuthVisibility() {
@@ -3041,23 +4114,35 @@ function enterCompanyAsMaster(empresaId) {
   showToast(`Acessando empresa: ${emp.nome}`);
 }
 
-function clearCompanyCadastros() {
+async function clearCompanyCadastros() {
   const emp = getCurrentEmpresa();
   if (!emp) return;
   if (!confirm(`Deseja zerar TODOS os cadastros operacionais (motoristas, cavalos, veículos e históricos) da empresa "${emp.nome}"?`)) return;
   emp.dados = buildEmptyState();
   syncActiveCompanyRef();
+  if (isCloudActive()) {
+    await syncCloudChangesToSupabase({ clearAll: true });
+    renderAll();
+    showToast('Todos os cadastros da empresa foram zerados na nuvem!');
+    return;
+  }
   saveState();
   renderAll();
   showToast('Todos os cadastros operacionais foram zerados!');
 }
 
-function resetCompanyDemoData() {
+async function resetCompanyDemoData() {
   const emp = getCurrentEmpresa();
   if (!emp) return;
   if (!confirm(`Deseja carregar todos os cadastros de teste na empresa "${emp.nome}"?`)) return;
-  emp.dados = buildScenarioStateForEmpresa(emp);
+  emp.dados = isCloudActive() ? buildMescladaState() : buildScenarioStateForEmpresa(emp);
   syncActiveCompanyRef();
+  if (isCloudActive()) {
+    await syncCloudChangesToSupabase({ clearAll: false });
+    renderAll();
+    showToast('Cadastros de demonstração carregados na nuvem!');
+    return;
+  }
   saveState();
   renderAll();
   showToast('Cadastros de teste carregados!');
@@ -11726,15 +12811,43 @@ function renderAdminEmpresarial() {
     return [u.nome, u.login, u.perfil, uEmp?.nome].filter(Boolean).join(' ').toLowerCase().includes(searchTerm);
   });
 
+  const cloudInvitePanelHtml = isCloudActive() ? `
+    <div class="admin-subbox" style="margin-bottom:12px; display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:10px;">
+      <div>
+        <div style="font-size:12px; color:var(--text-muted); font-weight:600;">Código de Convite da Empresa (FrotaControl &amp; Kanbany)</div>
+        <div style="font-size:16px; font-weight:800; letter-spacing:0.08em; margin-top:2px;">${escapeHtml(emp?.codigo_convite || '—')}</div>
+      </div>
+      <div style="display:flex; gap:8px; flex-wrap:wrap;">
+        <button type="button" class="btn btn-sm btn-outline" onclick="copyCloudInviteCode()">Copiar Código</button>
+        <button type="button" class="btn btn-sm btn-outline" onclick="copyCloudInviteLink()">Copiar Link</button>
+        <button type="button" class="btn btn-sm btn-outline" onclick="regenerateCloudInviteCode()">Gerar Novo</button>
+      </div>
+    </div>
+    ${(cloudSession?.convites || []).length ? `
+      <div class="admin-subbox" style="margin-bottom:12px;">
+        <div style="font-weight:700; font-size:12px; margin-bottom:6px;">Convites Pendentes (${cloudSession.convites.length})</div>
+        <div style="display:flex; flex-direction:column; gap:6px;">
+          ${cloudSession.convites.map(cv => `
+            <div style="display:flex; align-items:center; justify-content:space-between; gap:8px; font-size:12px;">
+              <span><strong>${escapeHtml(cv.email)}</strong> (${escapeHtml(cv.nome || 'Sem nome')}) • <span class="badge ${getRoleInfo(cv.frota_perfil || 'operador').badge}">${escapeHtml(getRoleInfo(cv.frota_perfil || 'operador').label)}</span></span>
+              <button type="button" class="btn btn-sm btn-danger-outline" onclick="revokeCloudInvite('${cv.id}')">Remover</button>
+            </div>
+          `).join('')}
+        </div>
+      </div>
+    ` : ''}
+  ` : '';
+
   return `
     <div class="admin-shell">
+      ${cloudInvitePanelHtml}
       <div class="admin-subbox admin-summary-bar">
         <div class="admin-summary-meta">
           <span><strong>${ativosCount}</strong> ${ativosCount === 1 ? 'ativo' : 'ativos'} de <strong>${allScopedUsers.length}</strong> logins</span>
           <span>•</span>
           <span>Empresa atual: <strong>${escapeHtml(emp?.nome || 'Empresa')}</strong></span>
         </div>
-        <button class="btn btn-sm btn-primary" onclick="openModal('novo_login')">+ Novo Login</button>
+        <button class="btn btn-sm btn-primary" onclick="openModal('novo_login')">${isCloudActive() ? '+ Convidar Usuário' : '+ Novo Login'}</button>
       </div>
 
       <div class="data-table-card">
@@ -11807,7 +12920,7 @@ function maskCnpjInput(input) {
   input.value = v;
 }
 
-function saveCurrentEmpresaInfo() {
+async function saveCurrentEmpresaInfo() {
   const emp = getCurrentEmpresa();
   if (!emp) return;
   const nomeInput = document.getElementById('admin-emp-nome');
@@ -11823,24 +12936,52 @@ function saveCurrentEmpresaInfo() {
 
   emp.nome = nome;
   emp.cnpj = cnpj;
+  if (isCloudActive() && fcSbClient) {
+    const { error } = await fcSbClient.from('empresas').update({ nome, cnpj }).eq('id', emp.id);
+    if (error) { alert(error.message); return; }
+    cloudSession.empresa.nome = nome;
+    cloudSession.empresa.cnpj = cnpj;
+    renderAll();
+    showToast('Dados da empresa atualizados na nuvem!');
+    return;
+  }
   saveState();
   renderAll();
   showToast('Dados da empresa atualizados.');
 }
 
-function toggleUserAtivo(userId) {
+async function toggleUserAtivo(userId) {
   const u = platformState.usuarios.find(x => x.id === userId);
   if (!u) return;
-  u.ativo = u.ativo === false;
+  const novoAtivo = u.ativo === false;
+  if (isCloudActive() && fcSbClient) {
+    const { error } = await fcSbClient.rpc('atualizar_perfil_frota_membro', {
+      p_perfil_id: userId,
+      p_frota_perfil: u.perfil || 'operador',
+      p_ativo: novoAtivo
+    });
+    if (error) { alert(error.message); return; }
+    await loadCloudCompanyData({ quiet: true });
+    showToast(`Usuário ${u.nome} ${novoAtivo ? 'ativado' : 'bloqueado'}.`);
+    return;
+  }
+  u.ativo = novoAtivo;
   saveState();
   renderAll();
   showToast(`Login @${u.login} ${u.ativo ? 'ativado' : 'bloqueado'}.`);
 }
 
-function deleteUser(userId) {
+async function deleteUser(userId) {
   const u = platformState.usuarios.find(x => x.id === userId);
   if (!u) return;
-  if (!confirm(`Deseja realmente excluir o login @${u.login}?`)) return;
+  if (!confirm(`Deseja realmente excluir o acesso de ${u.nome} (${u.login})?`)) return;
+  if (isCloudActive() && fcSbClient) {
+    const { error } = await fcSbClient.rpc('remover_membro_empresa', { p_perfil_id: userId });
+    if (error) { alert(error.message); return; }
+    await loadCloudCompanyData({ quiet: true });
+    showToast(`Membro ${u.nome} removido da empresa.`);
+    return;
+  }
   platformState.usuarios = platformState.usuarios.filter(x => x.id !== userId);
   saveState();
   renderAll();
@@ -13299,45 +14440,90 @@ function openModal(type, targetId = '') {
     const u = isEdit ? platformState.usuarios.find(x => x.id === targetId) : null;
     if (isEdit && !u) { activeModal = null; return; }
     const emp = getCurrentEmpresa();
+    const cloudMode = isCloudActive();
 
-    titleEl.textContent = isEdit ? `Editar Login — @${u.login}` : 'Criar Novo Login';
-    bodyEl.innerHTML = `
-      <div class="form-field">
-        <label class="form-label">Nome completo *</label>
-        <input class="form-input" id="f-user-nome" value="${escapeHtml(u?.nome || '')}" placeholder="Ex: Maria Souza" required />
-      </div>
-      <div class="form-row-2">
+    if (cloudMode) {
+      titleEl.textContent = isEdit ? `Editar Perfil — ${u.nome}` : 'Pré-Autorizar Convite de Usuário';
+      bodyEl.innerHTML = `
+        ${!isEdit ? `
+          <div class="alert-info">
+            Informe o e-mail e setor do colega. Ele entrará usando a aba <strong>Convite</strong> com o código <strong>${escapeHtml(emp?.codigo_convite || '')}</strong> e herdará o setor automaticamente.
+          </div>
+        ` : ''}
         <div class="form-field">
-          <label class="form-label">Login de acesso *</label>
-          <input class="form-input" id="f-user-login" value="${escapeHtml(u?.login || '')}" placeholder="Ex: maria" required />
+          <label class="form-label">Nome completo *</label>
+          <input class="form-input" id="f-user-nome" value="${escapeHtml(u?.nome || '')}" placeholder="Ex: Maria Souza" ${isEdit ? 'disabled' : 'required'} />
         </div>
+        <div class="form-row-2">
+          <div class="form-field">
+            <label class="form-label">E-mail corporativo *</label>
+            <input class="form-input" type="email" id="f-user-login" value="${escapeHtml(u?.login || '')}" placeholder="Ex: maria@empresa.com" ${isEdit ? 'disabled' : 'required'} />
+          </div>
+          <div class="form-field">
+            <label class="form-label">${isEdit ? 'CPF' : 'CPF (opcional)'}</label>
+            <input class="form-input" id="f-user-cpf" value="${escapeHtml(u?.cpf || '')}" placeholder="000.000.000-00" ${isEdit ? 'disabled' : ''} />
+            <input type="hidden" id="f-user-senha" value="" />
+          </div>
+        </div>
+        <div class="form-row-2">
+          <div class="form-field">
+            <label class="form-label">Perfil Setorial *</label>
+            <select class="form-select" id="f-user-perfil">
+              <option value="operador" ${(!u?.perfil || u?.perfil === 'operador') ? 'selected' : ''}>Operador / Programação</option>
+              <option value="gestao" ${u?.perfil === 'gestao' ? 'selected' : ''}>Gestão Operacional</option>
+              <option value="manutencao" ${u?.perfil === 'manutencao' ? 'selected' : ''}>Manutenção / Oficina</option>
+              <option value="compras" ${u?.perfil === 'compras' ? 'selected' : ''}>Compras / Suprimentos</option>
+              <option value="gr" ${u?.perfil === 'gr' ? 'selected' : ''}>Gerenciamento de Risco</option>
+              <option value="admin" ${u?.perfil === 'admin' ? 'selected' : ''}>Admin da Empresa</option>
+            </select>
+          </div>
+          <div class="form-field">
+            <label class="form-label">Empresa</label>
+            <input class="form-input" value="${escapeHtml(emp?.nome || '')}" disabled />
+          </div>
+        </div>
+      `;
+      setFooter(isEdit ? 'Salvar Perfil Setorial' : 'Gerar Convite');
+    } else {
+      titleEl.textContent = isEdit ? `Editar Login — @${u.login}` : 'Criar Novo Login';
+      bodyEl.innerHTML = `
         <div class="form-field">
-          <label class="form-label">${isEdit ? 'Nova senha (deixe vazio p/ manter)' : 'Senha inicial *'}</label>
-          <input class="form-input" type="password" id="f-user-senha" placeholder="Senha" ${isEdit ? '' : 'required'} />
+          <label class="form-label">Nome completo *</label>
+          <input class="form-input" id="f-user-nome" value="${escapeHtml(u?.nome || '')}" placeholder="Ex: Maria Souza" required />
         </div>
-      </div>
-      <div class="form-row-2">
-        <div class="form-field">
-          <label class="form-label">Perfil *</label>
-          <select class="form-select" id="f-user-perfil">
-            <option value="operador" ${(!u?.perfil || u?.perfil === 'operador') ? 'selected' : ''}>Operador / Programação</option>
-            <option value="gestao" ${u?.perfil === 'gestao' ? 'selected' : ''}>Gestão Operacional</option>
-            <option value="manutencao" ${u?.perfil === 'manutencao' ? 'selected' : ''}>Manutenção / Oficina</option>
-            <option value="compras" ${u?.perfil === 'compras' ? 'selected' : ''}>Compras / Suprimentos</option>
-            <option value="gr" ${u?.perfil === 'gr' ? 'selected' : ''}>Gerenciamento de Risco</option>
-            <option value="admin" ${u?.perfil === 'admin' ? 'selected' : ''}>Admin da Empresa</option>
-            ${isMaster() ? `<option value="admin_master" ${u?.perfil === 'admin_master' ? 'selected' : ''}>Admin Master</option>` : ''}
-          </select>
+        <div class="form-row-2">
+          <div class="form-field">
+            <label class="form-label">Login de acesso *</label>
+            <input class="form-input" id="f-user-login" value="${escapeHtml(u?.login || '')}" placeholder="Ex: maria" required />
+          </div>
+          <div class="form-field">
+            <label class="form-label">${isEdit ? 'Nova senha (deixe vazio p/ manter)' : 'Senha inicial *'}</label>
+            <input class="form-input" type="password" id="f-user-senha" placeholder="Senha" ${isEdit ? '' : 'required'} />
+          </div>
         </div>
-        <div class="form-field">
-          <label class="form-label">Empresa vinculada *</label>
-          <select class="form-select" id="f-user-empresa" ${!isMaster() ? 'disabled' : ''}>
-            ${platformState.empresas.map(e => `<option value="${e.id}" ${(u?.empresaId || emp?.id) === e.id ? 'selected' : ''}>${escapeHtml(e.nome)}</option>`).join('')}
-          </select>
+        <div class="form-row-2">
+          <div class="form-field">
+            <label class="form-label">Perfil *</label>
+            <select class="form-select" id="f-user-perfil">
+              <option value="operador" ${(!u?.perfil || u?.perfil === 'operador') ? 'selected' : ''}>Operador / Programação</option>
+              <option value="gestao" ${u?.perfil === 'gestao' ? 'selected' : ''}>Gestão Operacional</option>
+              <option value="manutencao" ${u?.perfil === 'manutencao' ? 'selected' : ''}>Manutenção / Oficina</option>
+              <option value="compras" ${u?.perfil === 'compras' ? 'selected' : ''}>Compras / Suprimentos</option>
+              <option value="gr" ${u?.perfil === 'gr' ? 'selected' : ''}>Gerenciamento de Risco</option>
+              <option value="admin" ${u?.perfil === 'admin' ? 'selected' : ''}>Admin da Empresa</option>
+              ${isMaster() ? `<option value="admin_master" ${u?.perfil === 'admin_master' ? 'selected' : ''}>Admin Master</option>` : ''}
+            </select>
+          </div>
+          <div class="form-field">
+            <label class="form-label">Empresa vinculada *</label>
+            <select class="form-select" id="f-user-empresa" ${!isMaster() ? 'disabled' : ''}>
+              ${platformState.empresas.map(e => `<option value="${e.id}" ${(u?.empresaId || emp?.id) === e.id ? 'selected' : ''}>${escapeHtml(e.nome)}</option>`).join('')}
+            </select>
+          </div>
         </div>
-      </div>
-    `;
-    setFooter(isEdit ? 'Salvar Alterações' : 'Criar Login');
+      `;
+      setFooter(isEdit ? 'Salvar Alterações' : 'Criar Login');
+    }
   } else if (type === 'nova_empresa') {
     titleEl.textContent = 'Cadastrar Nova Empresa na Plataforma';
     bodyEl.innerHTML = `
@@ -14410,6 +15596,25 @@ function handleModalSubmit(e) {
       alert('As senhas digitadas não conferem.');
       return;
     }
+    if (isCloudActive() && novaSenha && novaSenha.length < 6) {
+      alert('No modo nuvem Supabase, a nova senha deve ter no mínimo 6 caracteres.');
+      return;
+    }
+
+    if (isCloudActive() && fcSbClient) {
+      fcSbClient.from('perfis').update({ nome: novoNome }).eq('id', logged.id).then(async ({ error }) => {
+        if (error) { alert(error.message); return; }
+        cloudSession.perfil.nome = novoNome;
+        if (novaSenha) {
+          const { error: errPw } = await fcSbClient.auth.updateUser({ password: novaSenha });
+          if (errPw) { alert(errPw.message); return; }
+        }
+        await loadCloudCompanyData({ quiet: true });
+        showToast(novaSenha ? 'Perfil e senha atualizados na nuvem!' : 'Nome atualizado na nuvem!');
+      });
+      closeModal();
+      return;
+    }
 
     logged.nome = novoNome;
     if (novaSenha) {
@@ -14422,8 +15627,37 @@ function handleModalSubmit(e) {
     const isEdit = type === 'editar_login';
     const nome = document.getElementById('f-user-nome').value.trim();
     const login = document.getElementById('f-user-login').value.trim().toLowerCase();
-    const senha = document.getElementById('f-user-senha').value;
+    const senha = document.getElementById('f-user-senha')?.value || '';
     const perfil = document.getElementById('f-user-perfil').value;
+
+    if (isCloudActive() && fcSbClient) {
+      const cpf = (document.getElementById('f-user-cpf')?.value || '').trim();
+      if (isEdit) {
+        fcSbClient.rpc('atualizar_perfil_frota_membro', {
+          p_perfil_id: targetId,
+          p_frota_perfil: perfil,
+          p_ativo: true
+        }).then(async ({ error }) => {
+          if (error) { alert(error.message); return; }
+          await loadCloudCompanyData({ quiet: true });
+          showToast('Perfil setorial atualizado na nuvem!');
+        });
+      } else {
+        fcSbClient.rpc('criar_convite_frota', {
+          p_email: login,
+          p_nome: nome,
+          p_cpf: cpf,
+          p_frota_perfil: perfil
+        }).then(async ({ error }) => {
+          if (error) { alert(error.message); return; }
+          await loadCloudCompanyData({ quiet: true });
+          showToast(`Convite criado para ${login}! Envie o código ${cloudSession.empresa?.codigo_convite || ''}.`);
+        });
+      }
+      closeModal();
+      return;
+    }
+
     const empresaId = isMaster() ? document.getElementById('f-user-empresa').value : getCurrentEmpresa().id;
 
     const duplicate = platformState.usuarios.find(x => x.login.toLowerCase() === login && (!isEdit || x.id !== targetId));
@@ -14735,9 +15969,10 @@ if (getLoggedUser()) {
 }
 syncFromServer(true);
 initKanbanyBridge();
+initSupabaseAuthOnBoot();
 setInterval(() => {
   syncFromServer(false);
-  syncKanbanyBridge(false);
+  if (!isCloudActive()) syncKanbanyBridge(false);
 }, 4000);
 setInterval(() => tickTelemetryAutoLoop(), 4000);
 setInterval(() => {

@@ -29,23 +29,102 @@
         </div>
       </div>
 
+      <div class="login-tabs" id="fc-auth-tabs" role="tablist">
+        <button type="button" class="login-tab active" id="tab-auth-login" onclick="switchAuthTab('login')">Entrar</button>
+        <button type="button" class="login-tab" id="tab-auth-empresa" onclick="switchAuthTab('empresa')">Criar Empresa</button>
+        <button type="button" class="login-tab" id="tab-auth-convite" onclick="switchAuthTab('convite')">Convite</button>
+      </div>
+
       <form id="login-form" onsubmit="handleLoginSubmit(event)" class="login-form">
         <div class="form-field">
-          <label class="form-label" for="login-user">Login / Usuário</label>
-          <input class="form-input" id="login-user" type="text" placeholder="Ex: admin ou lucas" autocomplete="username" required />
+          <label class="form-label" for="login-user">E-mail (Nuvem) ou Usuário Local</label>
+          <input class="form-input" id="login-user" type="text" placeholder="Ex: gestor@empresa.com ou admin" autocomplete="username" required />
         </div>
         <div class="form-field">
           <label class="form-label" for="login-pass">Senha</label>
           <input class="form-input" id="login-pass" type="password" placeholder="Digite sua senha" autocomplete="current-password" required />
         </div>
         <div class="login-error hidden" id="login-error"></div>
-        <button type="submit" class="btn btn-primary login-submit-btn">Entrar na Empresa</button>
+        <div class="login-success hidden" id="login-success"></div>
+        <button type="submit" class="btn btn-primary login-submit-btn" id="btn-auth-login">Entrar na Empresa</button>
       </form>
 
-      <div class="login-hint">
-        <strong>Acesso inicial de teste:</strong><br />
-        Admin Master: <code>admin</code> / senha <code>123</code><br />
-        Operador (TransBrasil): <code>lucas</code> / senha <code>123</code>
+      <form id="signup-company-form" onsubmit="handleCloudCompanySignup(event)" class="login-form hidden">
+        <div class="form-field">
+          <label class="form-label" for="fc-reg-emp-nome">Nome da Transportadora *</label>
+          <input class="form-input" id="fc-reg-emp-nome" type="text" placeholder="Ex: Transportes Brasil Ltda" required />
+        </div>
+        <div class="form-row-2">
+          <div class="form-field">
+            <label class="form-label" for="fc-reg-emp-cnpj">CNPJ (opcional)</label>
+            <input class="form-input" id="fc-reg-emp-cnpj" type="text" placeholder="00.000.000/0001-00" maxlength="18" oninput="maskCnpjInput(this)" />
+          </div>
+          <div class="form-field">
+            <label class="form-label" for="fc-reg-user-nome">Seu Nome *</label>
+            <input class="form-input" id="fc-reg-user-nome" type="text" placeholder="Ex: João Silva" required />
+          </div>
+        </div>
+        <div class="form-field">
+          <label class="form-label" for="fc-reg-email">E-mail de Acesso *</label>
+          <input class="form-input" id="fc-reg-email" type="email" placeholder="gestor@transportadora.com.br" autocomplete="email" required />
+        </div>
+        <div class="form-field">
+          <label class="form-label" for="fc-reg-pass">Senha (mínimo 6 caracteres) *</label>
+          <input class="form-input" id="fc-reg-pass" type="password" placeholder="Crie uma senha forte" minlength="6" autocomplete="new-password" required />
+        </div>
+        <div class="login-error hidden" id="reg-error"></div>
+        <div class="login-success hidden" id="reg-success"></div>
+        <button type="submit" class="btn btn-primary login-submit-btn" id="btn-auth-empresa">Criar Empresa na Nuvem</button>
+      </form>
+
+      <form id="signup-invite-form" onsubmit="handleCloudInviteSignup(event)" class="login-form hidden">
+        <div class="form-row-2">
+          <div class="form-field">
+            <label class="form-label" for="fc-inv-codigo">Código do Convite *</label>
+            <input class="form-input" id="fc-inv-codigo" type="text" placeholder="EX: A1B2C3D4" maxlength="16" style="text-transform:uppercase;" required />
+          </div>
+          <div class="form-field">
+            <label class="form-label" for="fc-inv-cpf">CPF (opcional)</label>
+            <input class="form-input" id="fc-inv-cpf" type="text" placeholder="000.000.000-00" maxlength="14" />
+          </div>
+        </div>
+        <div class="form-field">
+          <label class="form-label" for="fc-inv-nome">Seu Nome Completo *</label>
+          <input class="form-input" id="fc-inv-nome" type="text" placeholder="Ex: Maria Souza" required />
+        </div>
+        <div class="form-field">
+          <label class="form-label" for="fc-inv-email">E-mail Convidado *</label>
+          <input class="form-input" id="fc-inv-email" type="email" placeholder="operacao@transportadora.com.br" autocomplete="email" required />
+        </div>
+        <div class="form-field">
+          <label class="form-label" for="fc-inv-pass">Senha (mínimo 6 caracteres) *</label>
+          <input class="form-input" id="fc-inv-pass" type="password" placeholder="Crie sua senha" minlength="6" autocomplete="new-password" required />
+        </div>
+        <div class="login-error hidden" id="inv-error"></div>
+        <div class="login-success hidden" id="inv-success"></div>
+        <button type="submit" class="btn btn-primary login-submit-btn" id="btn-auth-convite">Entrar com Convite</button>
+      </form>
+
+      <div id="fc-onboarding-box" class="login-form hidden">
+        <div class="alert-info" id="fc-onboarding-msg">
+          Conta autenticada sem empresa vinculada. Crie uma empresa ou informe o código de convite abaixo.
+        </div>
+        <div class="form-field">
+          <label class="form-label" for="fc-onb-emp-nome">Nova Empresa (Nome)</label>
+          <input class="form-input" id="fc-onb-emp-nome" type="text" placeholder="Ex: Transportadora Alpha" />
+        </div>
+        <button type="button" class="btn btn-primary login-submit-btn" onclick="handleCloudOnboardingEmpresa()">Vincular Nova Empresa</button>
+        <div class="form-field" style="margin-top:6px;">
+          <label class="form-label" for="fc-onb-codigo">Ou Código de Convite Existente</label>
+          <input class="form-input" id="fc-onb-codigo" type="text" placeholder="EX: A1B2C3D4" style="text-transform:uppercase;" />
+        </div>
+        <button type="button" class="btn btn-outline login-submit-btn" onclick="handleCloudOnboardingConvite()">Aceitar Convite</button>
+        <button type="button" class="btn btn-danger-outline login-submit-btn" onclick="logout()">Sair da Conta</button>
+      </div>
+
+      <div class="login-hint" id="login-hint-box">
+        <strong>Nuvem (Supabase + Kanbany):</strong> entre com seu <code>e-mail</code> e senha ou cadastre sua transportadora.<br />
+        <strong>Modo Teste Offline:</strong> Admin <code>admin</code> / <code>123</code> • Operador <code>lucas</code> / <code>123</code>
       </div>
     </div>
   </div>
@@ -551,6 +630,8 @@
   <!-- Folha de Impressão / Exportação PDF -->
   <section class="print-sheet" id="print-sheet" aria-hidden="true"></section>
 
+  <!-- Supabase JS Client v2 -->
+  <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
   <script src="app.js"></script>
 </body>
 </html>

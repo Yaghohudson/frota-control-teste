@@ -402,6 +402,8 @@ function buildDefaultRastreamentoConfig() {
     sincronizarGrSinal: true,
     mapaEngine: 'vetorial',
     mapaTileProvider: 'esri_ruas',
+    googleMapsApiKey: '',
+    googleMapsTraffic: true,
     mapeamentoCampos: {
       rootPath: '',
       idField: 'placa',
@@ -436,7 +438,9 @@ function normalizeRastreamentoConfig(raw) {
     sincronizarLocalAtual: base.sincronizarLocalAtual !== false,
     sincronizarGrSinal: base.sincronizarGrSinal !== false,
     mapaEngine: ['vetorial', 'osm'].includes(base.mapaEngine) ? base.mapaEngine : 'vetorial',
-    mapaTileProvider: ['esri_ruas', 'carto_voyager', 'esri_satelite', 'osm'].includes(base.mapaTileProvider) ? base.mapaTileProvider : 'esri_ruas',
+    mapaTileProvider: ['google_roadmap', 'google_hybrid', 'google_satellite', 'google_terrain', 'esri_ruas', 'carto_voyager', 'esri_satelite', 'osm'].includes(base.mapaTileProvider) ? base.mapaTileProvider : 'esri_ruas',
+    googleMapsApiKey: String(base.googleMapsApiKey || '').trim(),
+    googleMapsTraffic: base.googleMapsTraffic !== false,
     mapeamentoCampos: { ...def.mapeamentoCampos, ...mapBase }
   };
 }
@@ -11195,6 +11199,14 @@ let __leafletMap = null;
 let __leafletLayerGroup = null;
 let __leafletLoading = false;
 let __leafletFailed = false;
+let __gmapsMap = null;
+let __gmapsOverlays = [];
+let __gmapsPolylines = [];
+let __gmapsTrafficLayer = null;
+let __gmapsLoading = false;
+let __gmapsFailed = false;
+let __gmapsAuthFailed = false;
+let __gmapsLoadedKey = '';
 let __telemetryTimerId = null;
 
 function getRastreamentoConfig() {
@@ -11577,13 +11589,35 @@ function toggleTelemetrySimulator() {
   showToast(cfg.simuladorAtivo ? 'Simulador GPS ativado!' : 'Simulador GPS pausado.');
 }
 
+function isGoogleMapProvider(provKey) {
+  return String(provKey || '').startsWith('google_');
+}
+
+function isGoogleMapsReady(cfg) {
+  const c = cfg || getRastreamentoConfig();
+  return Boolean((c.googleMapsApiKey || '').trim()) || Boolean(window.google && window.google.maps);
+}
+
+function isGoogleMapsActive(cfg) {
+  const c = cfg || getRastreamentoConfig();
+  return c.mapaEngine === 'osm' && isGoogleMapProvider(c.mapaTileProvider) && isGoogleMapsReady(c);
+}
+
 function selectMapaUnit(unitKey) {
   mapaViewState.selectedKey = mapaViewState.selectedKey === unitKey ? null : unitKey;
   if (currentView === 'mapa_painel') {
     const units = getTrackedFleetUnits();
     const sel = units.find(u => u.key === unitKey);
-    if (sel && sel.telemetria && __leafletMap && getRastreamentoConfig().mapaEngine === 'osm') {
-      __leafletMap.setView([sel.telemetria.lat, sel.telemetria.lng], 9, { animate: true });
+    const cfg = getRastreamentoConfig();
+    if (sel && sel.telemetria && cfg.mapaEngine === 'osm') {
+      if (isGoogleMapsActive(cfg) && __gmapsMap) {
+        if (typeof __gmapsMap.panTo === 'function') __gmapsMap.panTo({ lat: sel.telemetria.lat, lng: sel.telemetria.lng });
+        if (typeof __gmapsMap.getZoom === 'function' && (__gmapsMap.getZoom() || 0) < 9 && typeof __gmapsMap.setZoom === 'function') {
+          __gmapsMap.setZoom(9);
+        }
+      } else if (__leafletMap) {
+        __leafletMap.setView([sel.telemetria.lat, sel.telemetria.lng], 9, { animate: true });
+      }
     }
     refreshMapaDomWithoutFlicker();
   }
@@ -11607,9 +11641,20 @@ function setMapaZoom(delta) {
   } else {
     mapaViewState.zoom = Math.min(3.5, Math.max(0.8, Number((mapaViewState.zoom + delta).toFixed(2))));
   }
-  if (__leafletMap && getRastreamentoConfig().mapaEngine === 'osm') {
-    if (delta === 0) __leafletMap.setView([-23.5, -46.8], 6);
-    else __leafletMap.setZoom(__leafletMap.getZoom() + (delta > 0 ? 1 : -1));
+  const cfg = getRastreamentoConfig();
+  if (cfg.mapaEngine === 'osm') {
+    if (isGoogleMapsActive(cfg) && __gmapsMap) {
+      if (delta === 0) {
+        if (typeof __gmapsMap.setCenter === 'function') __gmapsMap.setCenter({ lat: -23.5, lng: -46.8 });
+        if (typeof __gmapsMap.setZoom === 'function') __gmapsMap.setZoom(6);
+      } else if (typeof __gmapsMap.setZoom === 'function') {
+        const curZ = typeof __gmapsMap.getZoom === 'function' ? (__gmapsMap.getZoom() || 6) : 6;
+        __gmapsMap.setZoom(Math.max(3, Math.min(20, curZ + (delta > 0 ? 1 : -1))));
+      }
+    } else if (__leafletMap) {
+      if (delta === 0) __leafletMap.setView([-23.5, -46.8], 6);
+      else __leafletMap.setZoom(__leafletMap.getZoom() + (delta > 0 ? 1 : -1));
+    }
   }
   refreshMapaDomWithoutFlicker();
 }
@@ -11617,8 +11662,12 @@ function setMapaZoom(delta) {
 function toggleMapaVisualMode() {
   const cfg = getRastreamentoConfig();
   cfg.mapaEngine = cfg.mapaEngine === 'osm' ? 'vetorial' : 'osm';
-  if (cfg.mapaEngine === 'osm' && window.location.protocol === 'file:' && cfg.mapaTileProvider === 'osm') {
-    cfg.mapaTileProvider = 'esri_ruas';
+  if (cfg.mapaEngine === 'osm') {
+    if ((cfg.googleMapsApiKey || '').trim() && !isGoogleMapProvider(cfg.mapaTileProvider)) {
+      cfg.mapaTileProvider = 'google_roadmap';
+    } else if (window.location.protocol === 'file:' && cfg.mapaTileProvider === 'osm') {
+      cfg.mapaTileProvider = 'esri_ruas';
+    }
   }
   saveState();
   renderAll();
@@ -11627,7 +11676,10 @@ function toggleMapaVisualMode() {
 
 function setMapaTileProvider(provKey) {
   const cfg = getRastreamentoConfig();
-  if (window.location.protocol === 'file:' && provKey === 'osm') {
+  if (isGoogleMapProvider(provKey) && !isGoogleMapsReady(cfg)) {
+    showToast('Cole sua Chave API do Google Maps em Conector API / Teste para ativar o Google Maps. Usando Esri Ruas por enquanto.', 'error');
+    cfg.mapaTileProvider = 'esri_ruas';
+  } else if (window.location.protocol === 'file:' && provKey === 'osm') {
     showToast('OpenStreetMap exige servidor local (Iniciar-Sistema.bat). Usando Esri Ruas neste modo de arquivo.');
     cfg.mapaTileProvider = 'esri_ruas';
   } else {
@@ -11636,6 +11688,71 @@ function setMapaTileProvider(provKey) {
   cfg.mapaEngine = 'osm';
   saveState();
   renderAll();
+  afterMapaRender();
+}
+
+function toggleGoogleMapsTraffic() {
+  const cfg = getRastreamentoConfig();
+  cfg.googleMapsTraffic = cfg.googleMapsTraffic === false;
+  saveState();
+  if (__gmapsTrafficLayer && __gmapsMap && typeof __gmapsTrafficLayer.setMap === 'function') {
+    __gmapsTrafficLayer.setMap(cfg.googleMapsTraffic ? __gmapsMap : null);
+  }
+  renderAll();
+  afterMapaRender();
+}
+
+function saveGoogleMapsConfig(silent = false) {
+  if (!requireSectorAccess('mapa', 'configurar Google Maps')) return false;
+  const cfg = getRastreamentoConfig();
+  const keyInput = document.getElementById('f-trk-gmaps-key');
+  const provSelect = document.getElementById('f-trk-gmaps-provider');
+  const trafficChk = document.getElementById('f-trk-gmaps-traffic');
+  const hadKeyBefore = Boolean((cfg.googleMapsApiKey || '').trim());
+  const nextKey = keyInput ? keyInput.value.trim() : (cfg.googleMapsApiKey || '');
+  const keyChanged = nextKey !== (cfg.googleMapsApiKey || '');
+  cfg.googleMapsApiKey = nextKey;
+  if (keyChanged) {
+    __gmapsAuthFailed = false;
+    __gmapsFailed = false;
+  }
+  if (provSelect && provSelect.value) {
+    if (!nextKey && isGoogleMapProvider(provSelect.value)) {
+      cfg.mapaTileProvider = 'esri_ruas';
+    } else if (!hadKeyBefore && nextKey && !isGoogleMapProvider(provSelect.value)) {
+      cfg.mapaTileProvider = 'google_roadmap';
+    } else {
+      cfg.mapaTileProvider = provSelect.value;
+    }
+  } else if (nextKey && !isGoogleMapProvider(cfg.mapaTileProvider)) {
+    cfg.mapaTileProvider = 'google_roadmap';
+  }
+  if (trafficChk) {
+    cfg.googleMapsTraffic = Boolean(trafficChk.checked);
+  }
+  saveState();
+  if (!silent) {
+    renderAll();
+    if (__gmapsLoadedKey && nextKey && __gmapsLoadedKey !== nextKey && window.google && window.google.maps) {
+      showToast('Chave Google Maps atualizada! Recarregue a página (F5) se outro mapa já foi carregado nesta sessão.');
+    } else {
+      showToast(nextKey ? 'Google Maps configurado e pronto no Mapa ao Vivo!' : 'Chave Google Maps removida (usando mapas gratuitos).');
+    }
+  }
+  return true;
+}
+
+function openGoogleMapsPainel() {
+  if (document.getElementById('f-trk-gmaps-key')) {
+    if (!saveGoogleMapsConfig(true)) return;
+  }
+  const cfg = getRastreamentoConfig();
+  if ((cfg.googleMapsApiKey || '').trim() && !isGoogleMapProvider(cfg.mapaTileProvider)) {
+    cfg.mapaTileProvider = 'google_roadmap';
+  }
+  cfg.mapaEngine = 'osm';
+  saveState();
+  switchView('mapa_painel');
   afterMapaRender();
 }
 
@@ -11761,23 +11878,47 @@ function buildMapaOverlayHtml(filteredUnits, selectedUnit, cfg) {
 }
 
 const MAPA_TILE_PROVIDERS = {
+  google_roadmap: {
+    label: 'Google Maps — Ruas',
+    engine: 'google',
+    mapTypeId: 'roadmap'
+  },
+  google_hybrid: {
+    label: 'Google Maps — Híbrido',
+    engine: 'google',
+    mapTypeId: 'hybrid'
+  },
+  google_satellite: {
+    label: 'Google Maps — Satélite',
+    engine: 'google',
+    mapTypeId: 'satellite'
+  },
+  google_terrain: {
+    label: 'Google Maps — Terreno',
+    engine: 'google',
+    mapTypeId: 'terrain'
+  },
   esri_ruas: {
-    label: 'Esri Ruas',
+    label: 'Esri Ruas (Gratuito)',
+    engine: 'leaflet',
     url: 'https://server.arcgisonline.com/ArcGIS/rest/services/World_Street_Map/MapServer/tile/{z}/{y}/{x}',
     opts: { maxZoom: 18, attribution: 'Tiles &copy; Esri' }
   },
   carto_voyager: {
-    label: 'CARTO Ruas',
+    label: 'CARTO Ruas (Gratuito)',
+    engine: 'leaflet',
     url: 'https://{s}.basemaps.cartocdn.com/rastertiles/voyager/{z}/{x}/{y}{r}.png',
     opts: { subdomains: 'abcd', maxZoom: 19, attribution: '&copy; CARTO &copy; OpenStreetMap' }
   },
   esri_satelite: {
-    label: 'Esri Satélite',
+    label: 'Esri Satélite (Gratuito)',
+    engine: 'leaflet',
     url: 'https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}',
     opts: { maxZoom: 18, attribution: 'Tiles &copy; Esri Imagery' }
   },
   osm: {
     label: 'OpenStreetMap (Localhost)',
+    engine: 'leaflet',
     url: 'https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png',
     opts: { maxZoom: 18, attribution: '&copy; OpenStreetMap' }
   }
@@ -11817,6 +11958,8 @@ function renderMapaDetailOverlayHtml(selectedUnit) {
 
 function renderMapaStageInner(filteredUnits, selectedUnit, cfg) {
   const showOsm = cfg.mapaEngine === 'osm';
+  const useGoogle = isGoogleMapsActive(cfg);
+  const gmapsReady = isGoogleMapsReady(cfg);
   const overlay = buildMapaOverlayHtml(filteredUnits, selectedUnit, cfg);
   const provKey = cfg.mapaTileProvider || 'esri_ruas';
 
@@ -11830,8 +11973,20 @@ function renderMapaStageInner(filteredUnits, selectedUnit, cfg) {
       <div class="mapa-hud-bar">
         ${showOsm ? `
           <select class="select-filter" style="padding:4px 8px;font-size:11.5px;min-height:28px;" onchange="setMapaTileProvider(this.value)" title="Escolher mapa base">
-            ${Object.entries(MAPA_TILE_PROVIDERS).map(([k, info]) => `<option value="${k}" ${provKey === k ? 'selected' : ''}>${escapeHtml(info.label)}</option>`).join('')}
+            ${Object.entries(MAPA_TILE_PROVIDERS).map(([k, info]) => {
+              const suffix = info.engine === 'google' && !gmapsReady ? ' (requer chave API)' : '';
+              return `<option value="${k}" ${provKey === k ? 'selected' : ''}>${escapeHtml(info.label + suffix)}</option>`;
+            }).join('')}
           </select>
+          ${useGoogle ? `
+            <button type="button" class="btn btn-sm ${cfg.googleMapsTraffic !== false ? 'btn-green' : 'btn-outline'}" onclick="toggleGoogleMapsTraffic()" title="Exibir ou ocultar trânsito ao vivo">
+              Trânsito
+            </button>
+          ` : (!gmapsReady ? `
+            <button type="button" class="btn btn-sm btn-outline" onclick="switchView('mapa_integracao')" title="Inserir Chave API do Google Maps">
+              Conectar Google Maps
+            </button>
+          ` : '')}
         ` : ''}
         <button type="button" class="btn btn-sm ${showOsm ? 'btn-blue' : 'btn-outline'}" onclick="toggleMapaVisualMode()">
           ${showOsm ? 'Voltar ao Mapa Vetorial' : 'Mapa Real (Ruas)'}
@@ -11891,7 +12046,8 @@ function renderMapaStageInner(filteredUnits, selectedUnit, cfg) {
 
   return `
     ${hudHtml}
-    <div id="mapa-leaflet-host" class="mapa-leaflet-host" ${showOsm ? '' : 'style="display:none;"'}></div>
+    <div id="mapa-gmaps-host" class="mapa-gmaps-host" ${useGoogle ? '' : 'style="display:none;"'}></div>
+    <div id="mapa-leaflet-host" class="mapa-leaflet-host" ${(showOsm && !useGoogle) ? '' : 'style="display:none;"'}></div>
     ${vectorSvg}
     ${legendHtml}
     <div id="mapa-detail-overlay">${detailCardHtml}</div>
@@ -11955,6 +12111,32 @@ function renderMapaPainel() {
   `;
 }
 
+let __FcGmapsOverlayClass = null;
+
+function clearGmapsEntities() {
+  __gmapsOverlays.forEach(o => { try { o.setMap(null); } catch {} });
+  __gmapsOverlays = [];
+  __gmapsPolylines.forEach(p => { try { p.setMap(null); } catch {} });
+  __gmapsPolylines = [];
+}
+
+function destroyGmapsInstance() {
+  clearGmapsEntities();
+  if (__gmapsTrafficLayer) {
+    try { __gmapsTrafficLayer.setMap(null); } catch {}
+    __gmapsTrafficLayer = null;
+  }
+  __gmapsMap = null;
+}
+
+function destroyLeafletInstance() {
+  if (__leafletMap) {
+    try { __leafletMap.remove(); } catch {}
+    __leafletMap = null;
+  }
+  __leafletLayerGroup = null;
+}
+
 function refreshMapaDomWithoutFlicker() {
   if (currentView !== 'mapa_painel') return;
   const allUnits = getTrackedFleetUnits();
@@ -11970,8 +12152,26 @@ function refreshMapaDomWithoutFlicker() {
     shellEl.innerHTML = renderMapaStageInner(filtered, selectedUnit, cfg);
   } else if (cfg.mapaEngine === 'osm') {
     if (detailEl) detailEl.innerHTML = renderMapaDetailOverlayHtml(selectedUnit);
-    syncLeafletMarkers(filtered);
+    if (isGoogleMapsActive(cfg)) {
+      syncGmapsMarkers(filtered);
+    } else {
+      syncLeafletMarkers(filtered);
+    }
   }
+}
+
+function buildMapaVehiclePinHtml(u, isSel) {
+  const t = u.telemetria;
+  const isCold = u.tipoBau === 'Baú Frigorífico';
+  return `
+    <div class="mapa-vehicle-marker ${isSel ? 'selected' : ''} ${u.emMovimento ? 'is-moving' : ''}" style="--pin-color:${u.pinColor}; position:relative; transform:none;">
+      <span class="mapa-vehicle-pin">
+        ${getMapVehicleIconSvg(u.categoria, 24, { bitremPosicao: u.bitremPosicao })}
+        ${isCold ? `<span class="mapa-pin-cold" title="Baú Frigorífico">❄</span>` : ''}
+      </span>
+      <span class="mapa-pin-plate">${escapeHtml(u.placa)}${u.emMovimento ? `<span class="mapa-pin-speed">${Math.round(t.velocidadeKmh)}km/h</span>` : ''}${isCold && t.temperaturaC !== null ? `<span class="mapa-pin-speed">${t.temperaturaC}°C</span>` : ''}</span>
+    </div>
+  `;
 }
 
 function syncLeafletMarkers(units) {
@@ -11984,26 +12184,205 @@ function syncLeafletMarkers(units) {
       window.L.polyline([[t.originLat, t.originLng], [t.lat, t.lng]], { color: u.pinColor, weight: 3, opacity: 0.85 }).addTo(__leafletLayerGroup);
       window.L.polyline([[t.lat, t.lng], [t.destLat, t.destLng]], { color: u.pinColor, weight: 2, dashArray: '5,6', opacity: 0.55 }).addTo(__leafletLayerGroup);
     }
-    const isCold = u.tipoBau === 'Baú Frigorífico';
     const isSel = u.key === mapaViewState.selectedKey;
-    const iconHtml = `
-      <div class="mapa-vehicle-marker ${isSel ? 'selected' : ''} ${u.emMovimento ? 'is-moving' : ''}" style="--pin-color:${u.pinColor}; position:relative; transform:none;">
-        <span class="mapa-vehicle-pin">
-          ${getMapVehicleIconSvg(u.categoria, 24, { bitremPosicao: u.bitremPosicao })}
-          ${isCold ? `<span class="mapa-pin-cold" title="Baú Frigorífico">❄</span>` : ''}
-        </span>
-        <span class="mapa-pin-plate">${escapeHtml(u.placa)}${u.emMovimento ? `<span class="mapa-pin-speed">${Math.round(t.velocidadeKmh)}km/h</span>` : ''}${isCold && t.temperaturaC !== null ? `<span class="mapa-pin-speed">${t.temperaturaC}°C</span>` : ''}</span>
-      </div>
-    `;
+    const iconHtml = buildMapaVehiclePinHtml(u, isSel);
     const divIcon = window.L.divIcon({ className: '', html: iconHtml, iconSize: [74, 62], iconAnchor: [37, 24] });
     const marker = window.L.marker([t.lat, t.lng], { icon: divIcon }).addTo(__leafletLayerGroup);
     marker.on('click', () => selectMapaUnit(u.key));
   });
 }
 
+function ensureGmapsOverlayClass() {
+  if (__FcGmapsOverlayClass || typeof window.google === 'undefined' || !window.google.maps || typeof window.google.maps.OverlayView !== 'function') {
+    return __FcGmapsOverlayClass;
+  }
+  __FcGmapsOverlayClass = class extends window.google.maps.OverlayView {
+    constructor(lat, lng, html, unitKey) {
+      super();
+      this.lat = lat;
+      this.lng = lng;
+      this.html = html;
+      this.unitKey = unitKey;
+      this.div = null;
+    }
+    onAdd() {
+      const div = document.createElement('div');
+      div.style.position = 'absolute';
+      div.style.cursor = 'pointer';
+      div.style.transform = 'translate(-50%, -24px)';
+      div.innerHTML = this.html;
+      div.addEventListener('click', (ev) => {
+        ev.stopPropagation();
+        selectMapaUnit(this.unitKey);
+      });
+      this.div = div;
+      const panes = this.getPanes();
+      if (panes && panes.overlayMouseTarget) panes.overlayMouseTarget.appendChild(div);
+    }
+    draw() {
+      if (!this.div) return;
+      const proj = this.getProjection();
+      if (!proj) return;
+      const pt = proj.fromLatLngToDivPixel(new window.google.maps.LatLng(this.lat, this.lng));
+      if (!pt) return;
+      this.div.style.left = `${Math.round(pt.x)}px`;
+      this.div.style.top = `${Math.round(pt.y)}px`;
+    }
+    onRemove() {
+      if (this.div && this.div.parentNode) {
+        this.div.parentNode.removeChild(this.div);
+      }
+      this.div = null;
+    }
+  };
+  return __FcGmapsOverlayClass;
+}
+
+function syncGmapsMarkers(units) {
+  if (!__gmapsMap || typeof window.google === 'undefined' || !window.google.maps) return;
+  clearGmapsEntities();
+  const cfg = getRastreamentoConfig();
+
+  if (typeof window.google.maps.TrafficLayer === 'function') {
+    if (!__gmapsTrafficLayer) __gmapsTrafficLayer = new window.google.maps.TrafficLayer();
+    if (typeof __gmapsTrafficLayer.setMap === 'function') {
+      __gmapsTrafficLayer.setMap(cfg.googleMapsTraffic !== false ? __gmapsMap : null);
+    }
+  }
+
+  const OverlayCls = ensureGmapsOverlayClass();
+  units.forEach(u => {
+    const t = u.telemetria;
+    if (!t || typeof t.lat !== 'number' || typeof t.lng !== 'number') return;
+    if (u.emMovimento && typeof window.google.maps.Polyline === 'function') {
+      const pastLine = new window.google.maps.Polyline({
+        path: [{ lat: t.originLat, lng: t.originLng }, { lat: t.lat, lng: t.lng }],
+        strokeColor: u.pinColor,
+        strokeOpacity: 0.85,
+        strokeWeight: 3,
+        map: __gmapsMap
+      });
+      const futureLine = new window.google.maps.Polyline({
+        path: [{ lat: t.lat, lng: t.lng }, { lat: t.destLat, lng: t.destLng }],
+        strokeColor: u.pinColor,
+        strokeOpacity: 0,
+        strokeWeight: 2,
+        icons: [{ icon: { path: 'M 0,-1 0,1', strokeOpacity: 0.65, scale: 3 }, offset: '0', repeat: '12px' }],
+        map: __gmapsMap
+      });
+      __gmapsPolylines.push(pastLine, futureLine);
+    }
+
+    const isSel = u.key === mapaViewState.selectedKey;
+    if (OverlayCls) {
+      const ov = new OverlayCls(t.lat, t.lng, buildMapaVehiclePinHtml(u, isSel), u.key);
+      ov.setMap(__gmapsMap);
+      __gmapsOverlays.push(ov);
+    } else if (typeof window.google.maps.Marker === 'function') {
+      const mk = new window.google.maps.Marker({
+        position: { lat: t.lat, lng: t.lng },
+        map: __gmapsMap,
+        title: u.placa
+      });
+      if (typeof mk.addListener === 'function') {
+        mk.addListener('click', () => selectMapaUnit(u.key));
+      }
+      __gmapsOverlays.push(mk);
+    }
+  });
+}
+
 function afterMapaRender() {
   const cfg = getRastreamentoConfig();
   if (cfg.mapaEngine !== 'osm') return;
+
+  if (isGoogleMapsActive(cfg)) {
+    destroyLeafletInstance();
+    const host = document.getElementById('mapa-gmaps-host');
+    if (!host) return;
+
+    const initGmaps = () => {
+      if (typeof window.google === 'undefined' || !window.google.maps || typeof window.google.maps.Map !== 'function') return;
+      const provKey = cfg.mapaTileProvider || 'google_roadmap';
+      const prov = MAPA_TILE_PROVIDERS[provKey] || MAPA_TILE_PROVIDERS.google_roadmap;
+      const mapTypeId = prov.mapTypeId || 'roadmap';
+      const hostMatches = __gmapsMap && typeof __gmapsMap.getDiv === 'function' && __gmapsMap.getDiv() === host;
+      if (!hostMatches) {
+        destroyGmapsInstance();
+        __gmapsMap = new window.google.maps.Map(host, {
+          center: { lat: -23.5, lng: -46.8 },
+          zoom: 6,
+          mapTypeId,
+          mapTypeControl: false,
+          streetViewControl: true,
+          fullscreenControl: false,
+          zoomControl: false,
+          gestureHandling: 'greedy'
+        });
+      } else if (typeof __gmapsMap.setMapTypeId === 'function') {
+        __gmapsMap.setMapTypeId(mapTypeId);
+      }
+      syncGmapsMarkers(filterMapaUnits(getTrackedFleetUnits()));
+    };
+
+    if (typeof window.google !== 'undefined' && window.google.maps && typeof window.google.maps.Map === 'function') {
+      initGmaps();
+      return;
+    }
+
+    const apiKey = (cfg.googleMapsApiKey || '').trim();
+    if (!apiKey || __gmapsAuthFailed || __gmapsFailed) {
+      cfg.mapaTileProvider = 'esri_ruas';
+      saveState();
+      renderAll();
+      afterMapaRender();
+      return;
+    }
+    if (__gmapsLoading) return;
+    __gmapsLoading = true;
+    __gmapsLoadedKey = apiKey;
+
+    window.gm_authFailure = () => {
+      __gmapsAuthFailed = true;
+      __gmapsLoading = false;
+      destroyGmapsInstance();
+      const c = getRastreamentoConfig();
+      if (isGoogleMapProvider(c.mapaTileProvider)) {
+        c.mapaTileProvider = 'esri_ruas';
+        saveState();
+        renderAll();
+        afterMapaRender();
+      }
+      showToast('Chave Google Maps recusada (verifique API ativada e restrição HTTP no Google Cloud). Usando Esri Ruas como alternativa.', 'error');
+    };
+
+    window.__onFcGmapsLoaded = () => {
+      __gmapsLoading = false;
+      const c = getRastreamentoConfig();
+      if (currentView === 'mapa_painel' && isGoogleMapsActive(c) && !__gmapsAuthFailed) {
+        initGmaps();
+      }
+    };
+
+    const scr = document.createElement('script');
+    scr.async = true;
+    scr.defer = true;
+    scr.src = `https://maps.googleapis.com/maps/api/js?key=${encodeURIComponent(apiKey)}&v=weekly&loading=async&callback=__onFcGmapsLoaded`;
+    scr.onerror = () => {
+      __gmapsLoading = false;
+      __gmapsFailed = true;
+      const c = getRastreamentoConfig();
+      c.mapaTileProvider = 'esri_ruas';
+      saveState();
+      showToast('Google Maps indisponível no momento — usando Esri Ruas como fallback.', 'error');
+      renderAll();
+      afterMapaRender();
+    };
+    document.head.appendChild(scr);
+    return;
+  }
+
+  destroyGmapsInstance();
   const host = document.getElementById('mapa-leaflet-host');
   if (!host) return;
 
@@ -12014,13 +12393,10 @@ function afterMapaRender() {
 
   const initMap = () => {
     if (typeof window.L === 'undefined') return;
-    if (__leafletMap) {
-      try { __leafletMap.remove(); } catch {}
-      __leafletMap = null;
-    }
+    destroyLeafletInstance();
     __leafletMap = window.L.map(host, { zoomControl: false }).setView([-23.5, -46.8], 6);
     const provKey = cfg.mapaTileProvider || 'esri_ruas';
-    const prov = MAPA_TILE_PROVIDERS[provKey] || MAPA_TILE_PROVIDERS.esri_ruas;
+    const prov = (MAPA_TILE_PROVIDERS[provKey] && MAPA_TILE_PROVIDERS[provKey].url) ? MAPA_TILE_PROVIDERS[provKey] : MAPA_TILE_PROVIDERS.esri_ruas;
     const layer = window.L.tileLayer(prov.url, prov.opts).addTo(__leafletMap);
     let tileErrCount = 0;
     layer.on('tileerror', () => {
@@ -12323,6 +12699,9 @@ function saveTrackerConnectorConfig(silent = false) {
     ignitionField: (document.getElementById('f-trk-map-ign')?.value || '').trim() || 'ignicao',
     tempField: (document.getElementById('f-trk-map-temp')?.value || '').trim() || 'temperatura'
   };
+  if (document.getElementById('f-trk-gmaps-key')) {
+    saveGoogleMapsConfig(true);
+  }
   saveState();
   if (!silent) {
     renderAll();
@@ -12447,9 +12826,55 @@ function renderMapaIntegracao() {
   const webhookUrl = window.location.protocol !== 'file:'
     ? `${window.location.origin}/api/telemetry`
     : 'http://localhost:8080/api/telemetry';
+  const hasGmapsKey = Boolean((cfg.googleMapsApiKey || '').trim());
+  const originHint = window.location.protocol !== 'file:' && window.location.origin
+    ? `${window.location.origin}/*`
+    : 'https://yaghohudson.github.io/*';
 
   return `
     <div class="admin-shell">
+      <section class="data-table-card" style="padding:18px; display:flex; flex-direction:column; gap:12px; margin-bottom:16px;">
+        <div style="display:flex; justify-content:space-between; align-items:flex-start; gap:10px; flex-wrap:wrap;">
+          <div>
+            <h2 class="admin-card-title">Google Maps (Mapa Real, Satélite, Street View &amp; Trânsito ao Vivo)</h2>
+            <p class="admin-card-subtitle">Conecte sua Google Maps JavaScript API Key para ativar o Google Maps oficial no Mapa ao Vivo (fallback gratuito automático se ficar sem chave)</p>
+          </div>
+          <span class="badge ${hasGmapsKey ? 'badge-green' : 'badge-gray'}">
+            ${hasGmapsKey ? 'Google Maps Conectado' : 'Sem Chave (Usando Esri/CARTO)'}
+          </span>
+        </div>
+
+        <div class="form-row-2">
+          <div class="form-field">
+            <label class="form-label" for="f-trk-gmaps-key">Google Maps API Key</label>
+            <input class="form-input" id="f-trk-gmaps-key" value="${escapeHtml(cfg.googleMapsApiKey || '')}" placeholder="Cole sua chave (ex: AIzaSy...)" autocomplete="off" />
+          </div>
+          <div class="form-field">
+            <label class="form-label" for="f-trk-gmaps-provider">Estilo Padrão no Mapa Real</label>
+            <select class="form-select" id="f-trk-gmaps-provider">
+              ${Object.entries(MAPA_TILE_PROVIDERS).map(([k, info]) =>
+                `<option value="${k}" ${cfg.mapaTileProvider === k ? 'selected' : ''}>${escapeHtml(info.label)}</option>`
+              ).join('')}
+            </select>
+          </div>
+        </div>
+
+        <div class="admin-subbox" style="display:flex; justify-content:space-between; align-items:center; gap:12px; flex-wrap:wrap;">
+          <label style="display:flex; align-items:center; gap:8px; font-size:12.5px; cursor:pointer;">
+            <input type="checkbox" id="f-trk-gmaps-traffic" ${cfg.googleMapsTraffic !== false ? 'checked' : ''} />
+            <span>Exibir camada de <strong>Trânsito ao Vivo</strong> (TrafficLayer) no Google Maps</span>
+          </label>
+          <span style="font-size:11.5px; color:var(--text-muted);">
+            Google Cloud: ative <strong>Maps JavaScript API</strong> e libere <code>${escapeHtml(originHint)}</code> nas restrições HTTP
+          </span>
+        </div>
+
+        <div style="display:flex; gap:8px; flex-wrap:wrap;">
+          <button type="button" class="btn btn-primary" onclick="saveGoogleMapsConfig()">Salvar Google Maps</button>
+          <button type="button" class="btn btn-blue" onclick="openGoogleMapsPainel()">Abrir Google Maps no Painel</button>
+        </div>
+      </section>
+
       <div class="mapa-integracao-grid">
         <section class="data-table-card" style="padding:18px; display:flex; flex-direction:column; gap:12px;">
           <div style="display:flex; justify-content:space-between; align-items:flex-start; gap:10px;">
